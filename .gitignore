@@ -1,0 +1,27 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables 
+.env
+.env.*
+
+# Testing & coverage (pytest)
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Linter / type checker cache
+.ruff_cache/
+.mypy_cache/
+
+# Logs
+*.log
