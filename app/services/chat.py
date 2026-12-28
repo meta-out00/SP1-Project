@@ -1,7 +1,7 @@
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from app.core.errors import GatewayError
@@ -14,6 +14,10 @@ from app.schemas.client import (
     ResponseMessage,
     UsageInfo,
 )
+
+StreamDoneCallback = Callable[
+    [int, dict[str, Any], str | None], Awaitable[None]
+]
 
 
 def _to_normalized_request(
@@ -81,7 +85,10 @@ async def run_chat(
 
 
 async def prepare_chat_stream(
-    req: ChatCompletionRequest, config: ProviderConfig, model_name: str
+    req: ChatCompletionRequest,
+    config: ProviderConfig,
+    model_name: str,
+    on_complete: StreamDoneCallback | None = None,
 ) -> AsyncIterator[str]:
     provider = get_provider(config)
     norm_req = _to_normalized_request(req, model_name)
@@ -103,13 +110,26 @@ async def prepare_chat_stream(
     created = int(time.time())
 
     async def sse_generator() -> AsyncIterator[str]:
+        last_usage: dict[str, Any] = {}
+        if first_chunk.get("usage"):
+            last_usage = first_chunk["usage"]
         yield _format_sse_chunk(first_chunk, fallback_id, created, model_name)
         try:
             async for chunk in raw_stream:
+                if chunk.get("usage"):
+                    last_usage = chunk["usage"]
                 yield _format_sse_chunk(chunk, fallback_id, created, model_name)
         except GatewayError as exc:
+            if on_complete is not None:
+                await on_complete(exc.status_code, last_usage, exc.code)
             yield f"data: {json.dumps(exc.to_payload(), ensure_ascii=False)}\n\n"
             return
+        except Exception:
+            if on_complete is not None:
+                await on_complete(500, last_usage, "stream_error")
+            raise
+        if on_complete is not None:
+            await on_complete(200, last_usage, None)
         yield "data: [DONE]\n\n"
 
     return sse_generator()
