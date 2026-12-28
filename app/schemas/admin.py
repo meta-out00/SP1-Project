@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict , Field, ValidationError, field_validator, model_validator
 
 from app.schemas.mapping import DynamicMapping
 
@@ -147,3 +147,23 @@ class ApiKeyOut(BaseModel):
 
 class ApiKeyCreatedOut(ApiKeyOut):
     api_key: str
+
+
+# --- Logs ---
+class RequestLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    api_key_id: int | None
+    role_name: str | None
+    provider_name: str | None
+    model_name: str | None
+    upstream_model: str | None
+    is_stream: bool
+    status_code: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    latency_ms: int
+    error_code: str | None
+    created_at: datetime

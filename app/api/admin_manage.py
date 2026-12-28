@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import get_current_admin
 from app.core.errors import GatewayError
 from app.core.security import generate_virtual_api_key, hash_api_key
-from app.db.models import AdminUser, ApiKey, Model, Provider, Role, RoleModel
+from app.db.models import AdminUser, ApiKey, Model, Provider, RequestLog, Role, RoleModel
 from app.db.session import get_db
 from app.schemas.admin import (
     ApiKeyCreate,
@@ -17,6 +17,7 @@ from app.schemas.admin import (
     ApiKeyOut,
     ModelCreate,
     ModelOut,
+    RequestLogOut,
     RoleCreate,
     RoleOut,
 )
@@ -232,3 +233,18 @@ async def revoke_api_key(
     await db.commit()
     await db.refresh(key)
     return _to_key_out(key, key.role.name)
+
+
+# --- Logs ---
+@router.get("/logs", response_model=list[RequestLogOut])
+async def list_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    status_code: int | None = None,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[RequestLogOut]:
+    stmt = select(RequestLog).order_by(RequestLog.id.desc()).limit(limit)
+    if status_code is not None:
+        stmt = stmt.where(RequestLog.status_code == status_code)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [RequestLogOut.model_validate(row) for row in rows]

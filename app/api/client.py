@@ -4,11 +4,12 @@ from typing import Any
 from fastapi import APIRouter, Depends, Security
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import GatewayError
 from app.core.security import decrypt_secret
-from app.db.models import Provider
+from app.db.models import Model, Provider
 from app.db.session import get_db
 from app.providers.base import ProviderConfig
 from app.schemas.client import ChatCompletionRequest, ChatCompletionResponse
@@ -144,3 +145,53 @@ async def chat_completions(
             error_code=exc.code,
         )
         raise
+
+@router.get("/models")
+async def list_available_models(
+    creds: HTTPAuthorizationCredentials | None = Security(client_bearer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if (
+        creds is None
+        or creds.scheme.lower() != "bearer"
+        or not creds.credentials.strip()
+    ):
+        raise GatewayError(
+            status_code=401,
+            code="missing_api_key",
+            message="Missing Bearer API key",
+            error_type="authentication_error",
+        )
+
+    api_key = await authenticate_api_key(db, creds.credentials.strip())
+    allowed_ids = [m.id for m in api_key.role.models]
+    if not allowed_ids:
+        return {"object": "list", "data": []}
+
+    rows = (
+        await db.execute(
+            select(Model, Provider.name)
+            .join(Provider, Model.provider_id == Provider.id)
+            .where(
+                Model.id.in_(allowed_ids),
+                Model.is_active.is_(True),
+                Provider.is_active.is_(True),
+            )
+            .order_by(Model.id)
+        )
+    ).all()
+
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model.name,
+                "object": "model",
+                "created": int(model.created_at.timestamp()),
+                "owned_by": provider_name,
+                "is_default": model.is_default,
+            }
+            for model, provider_name in rows
+        ],
+    }
+
