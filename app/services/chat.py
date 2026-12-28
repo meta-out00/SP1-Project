@@ -88,6 +88,7 @@ async def prepare_chat_stream(
     req: ChatCompletionRequest,
     config: ProviderConfig,
     model_name: str,
+    request_id: str | None = None,
     on_complete: StreamDoneCallback | None = None,
 ) -> AsyncIterator[str]:
     provider = get_provider(config)
@@ -100,10 +101,11 @@ async def prepare_chat_stream(
     except StopAsyncIteration:
         raise GatewayError(
             status_code=502,
-            code="upstream_stream_incomplete",
+            code="UPSTREAM_STREAM_INCOMPLETE",
             message="Upstream stream returned no data",
-            error_type="upstream_error",
             provider=config.name,
+            request_id=request_id,
+            retryable=True,
         )
 
     fallback_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -120,14 +122,26 @@ async def prepare_chat_stream(
                     last_usage = chunk["usage"]
                 yield _format_sse_chunk(chunk, fallback_id, created, model_name)
         except GatewayError as exc:
+            if request_id is not None:
+                exc.request_id = request_id
             if on_complete is not None:
                 await on_complete(exc.status_code, last_usage, exc.code)
             yield f"data: {json.dumps(exc.to_payload(), ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
             return
         except Exception:
+            stream_err = GatewayError(
+                status_code=500,
+                code="STREAM_ERROR",
+                message="Upstream stream interrupted",
+                request_id=request_id,
+                retryable=True,
+            )
             if on_complete is not None:
-                await on_complete(500, last_usage, "stream_error")
-            raise
+                await on_complete(500, last_usage, stream_err.code)
+            yield f"data: {json.dumps(stream_err.to_payload(), ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+            return
         if on_complete is not None:
             await on_complete(200, last_usage, None)
         yield "data: [DONE]\n\n"

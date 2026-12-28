@@ -1,4 +1,5 @@
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends
@@ -84,12 +85,17 @@ async def admin_login(
     if admin is None or not verify_password(payload.password, admin.password_hash):
         raise GatewayError(
             status_code=401,
-            code="invalid_credentials",
+            code="INVALID_CREDENTIALS",
             message="Invalid username or password",
-            error_type="authentication_error",
+            retryable=False,
         )
 
-    token = create_access_token(str(admin.id), {"username": admin.username})
+    admin_id = str(admin.id)
+    admin_username = admin.username
+    admin.last_login_at = datetime.now(UTC)
+    await db.commit()
+
+    token = create_access_token(admin_id, {"username": admin_username})
     return AdminLoginResponse(
         access_token=token,
         expires_in_minutes=get_settings().jwt_expire_minutes,
@@ -111,9 +117,10 @@ async def create_provider(
     _admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> ProviderOut:
+    provider_name = payload.name.strip()
     raw_key = payload.api_key.strip() if payload.api_key else ""
     provider = Provider(
-        name=payload.name.strip(),
+        name=provider_name,
         mode=payload.mode,
         base_url=payload.base_url.strip(),
         endpoint_path=payload.endpoint_path.strip(),
@@ -131,9 +138,9 @@ async def create_provider(
         await db.rollback()
         raise GatewayError(
             status_code=409,
-            code="provider_name_exists",
-            message=f"Provider '{provider.name}' already exists",
-            error_type="invalid_request_error",
+            code="PROVIDER_NAME_EXISTS",
+            message=f"Provider '{provider_name}' already exists",
+            retryable=False,
         )
     await db.refresh(provider)
     return _to_provider_out(provider)
@@ -150,9 +157,9 @@ async def test_provider(
     if provider is None:
         raise GatewayError(
             status_code=404,
-            code="provider_not_found",
+            code="PROVIDER_NOT_FOUND",
             message=f"Provider id={provider_id} not found",
-            error_type="invalid_request_error",
+            retryable=False,
         )
 
     req = body or ProviderTestRequest()
@@ -173,7 +180,7 @@ async def test_provider(
             "mode": provider.mode,
             "latency_ms": int((time.perf_counter() - start) * 1000),
             "status_code": exc.status_code,
-            "error": redact_secrets(exc.to_payload()["error"]),
+            "error": redact_secrets(exc.to_payload()),
         }
 
     return {

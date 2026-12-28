@@ -1,4 +1,5 @@
 import time
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Security
@@ -14,8 +15,11 @@ from app.db.session import get_db
 from app.providers.base import ProviderConfig
 from app.schemas.client import ChatCompletionRequest, ChatCompletionResponse
 from app.services.access import (
+    add_quota_usage,
     authenticate_api_key,
+    enforce_quota,
     enforce_rpm_limit,
+    reset_quota_if_due,
     resolve_model,
     save_request_log,
 )
@@ -23,6 +27,25 @@ from app.services.chat import prepare_chat_stream, run_chat
 
 router = APIRouter(prefix="/v1", tags=["client"])
 client_bearer = HTTPBearer(auto_error=False, scheme_name="GatewayApiKey")
+
+
+def _require_bearer_key(
+    creds: HTTPAuthorizationCredentials | None,
+    request_id: str | None = None,
+) -> str:
+    if (
+        creds is None
+        or creds.scheme.lower() != "bearer"
+        or not creds.credentials.strip()
+    ):
+        raise GatewayError(
+            status_code=401,
+            code="MISSING_API_KEY",
+            message="Missing Bearer API key",
+            request_id=request_id,
+            retryable=False,
+        )
+    return creds.credentials.strip()
 
 
 def _to_provider_config(p: Provider) -> ProviderConfig:
@@ -46,41 +69,35 @@ async def chat_completions(
     creds: HTTPAuthorizationCredentials | None = Security(client_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> ChatCompletionResponse | StreamingResponse:
+    request_id = f"req_{uuid.uuid4().hex[:16]}"
     start = time.perf_counter()
     api_key_id: int | None = None
-    role_name: str | None = None
-    provider_name: str | None = None
-    model_name: str | None = req.model.strip()[:100] if req.model else None
-    upstream_model: str | None = None
+    model_id: int | None = None
+    provider_id: int | None = None
 
     try:
-        if (
-            creds is None
-            or creds.scheme.lower() != "bearer"
-            or not creds.credentials.strip()
-        ):
+        raw_key = _require_bearer_key(creds, request_id)
+        api_key = await authenticate_api_key(db, raw_key)
+        api_key_id = api_key.id
+
+        model, provider = await resolve_model(db, api_key, req.model)
+        model_id = model.id
+        provider_id = provider.id
+
+        # FR-05: dynamic_json รองรับเฉพาะ Non-streaming
+        if req.stream and provider.mode == "dynamic_json":
             raise GatewayError(
-                status_code=401,
-                code="missing_api_key",
-                message="Missing Bearer API key",
-                error_type="authentication_error",
+                status_code=400,
+                code="STREAMING_NOT_SUPPORTED",
+                message=f"Model '{model.model_name}' does not support streaming",
+                request_id=request_id,
+                retryable=False,
             )
 
-        # 1. ตรวจ Virtual API Key
-        api_key = await authenticate_api_key(db, creds.credentials.strip())
-        api_key_id = api_key.id
-        role_name = api_key.role.name
-
-        # 2. หาโมเดล (หรือ default) + เช็กสิทธิ์ Role
-        model, provider = await resolve_model(db, api_key, req.model)
-        model_name = model.name
-        provider_name = provider.name
-        upstream_model = model.upstream_model
-
-        # 3. คุม RPM แบบ atomic (หลังเช็กสิทธิ์แล้ว เพื่อไม่ให้ 403/404 กินโควตา)
+        # FR-10 & FR-09: เช็กโควตา -> เช็ก RPM (หลังผ่าน Auth/Model/Role แล้ว)
+        await enforce_quota(db, api_key)
         await enforce_rpm_limit(db, api_key)
 
-        # 4. ถอดรหัสคีย์ของค่าย AI หลังผ่านทุกด่านแล้ว
         config = _to_provider_config(provider)
 
         if req.stream:
@@ -89,23 +106,29 @@ async def chat_completions(
                 usage: dict[str, Any],
                 error_code: str | None,
             ) -> None:
+                in_tok = int(usage.get("prompt_tokens") or 0)
+                out_tok = int(usage.get("completion_tokens") or 0)
+                if api_key_id is not None and (in_tok + out_tok) > 0:
+                    await add_quota_usage(api_key_id, in_tok + out_tok)
                 await save_request_log(
+                    request_id=request_id,
                     api_key_id=api_key_id,
-                    role_name=role_name,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    upstream_model=upstream_model,
+                    model_id=model_id,
+                    provider_id=provider_id,
                     is_stream=True,
                     status_code=status_code,
-                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage.get("completion_tokens") or 0),
-                    total_tokens=int(usage.get("total_tokens") or 0),
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
                     latency_ms=int((time.perf_counter() - start) * 1000),
                     error_code=error_code,
                 )
 
             stream_gen = await prepare_chat_stream(
-                req, config, upstream_model, on_complete=log_stream
+                req,
+                config,
+                model.real_model_name,
+                request_id=request_id,
+                on_complete=log_stream,
             )
             return StreamingResponse(
                 stream_gen,
@@ -116,29 +139,30 @@ async def chat_completions(
                 },
             )
 
-        res = await run_chat(req, config, upstream_model)
+        res = await run_chat(req, config, model.real_model_name)
+        in_tok = res.usage.prompt_tokens
+        out_tok = res.usage.completion_tokens
+        await add_quota_usage(api_key_id, in_tok + out_tok)
         await save_request_log(
+            request_id=request_id,
             api_key_id=api_key_id,
-            role_name=role_name,
-            provider_name=provider_name,
-            model_name=model_name,
-            upstream_model=upstream_model,
+            model_id=model_id,
+            provider_id=provider_id,
             is_stream=False,
             status_code=200,
-            prompt_tokens=res.usage.prompt_tokens,
-            completion_tokens=res.usage.completion_tokens,
-            total_tokens=res.usage.total_tokens,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
             latency_ms=int((time.perf_counter() - start) * 1000),
         )
         return res
 
     except GatewayError as exc:
+        exc.request_id = request_id
         await save_request_log(
+            request_id=request_id,
             api_key_id=api_key_id,
-            role_name=role_name,
-            provider_name=provider_name,
-            model_name=model_name,
-            upstream_model=upstream_model,
+            model_id=model_id,
+            provider_id=provider_id,
             is_stream=req.stream,
             status_code=exc.status_code,
             latency_ms=int((time.perf_counter() - start) * 1000),
@@ -146,31 +170,21 @@ async def chat_completions(
         )
         raise
 
+
 @router.get("/models")
 async def list_available_models(
     creds: HTTPAuthorizationCredentials | None = Security(client_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if (
-        creds is None
-        or creds.scheme.lower() != "bearer"
-        or not creds.credentials.strip()
-    ):
-        raise GatewayError(
-            status_code=401,
-            code="missing_api_key",
-            message="Missing Bearer API key",
-            error_type="authentication_error",
-        )
-
-    api_key = await authenticate_api_key(db, creds.credentials.strip())
+    raw_key = _require_bearer_key(creds)
+    api_key = await authenticate_api_key(db, raw_key)
     allowed_ids = [m.id for m in api_key.role.models]
     if not allowed_ids:
         return {"object": "list", "data": []}
 
     rows = (
         await db.execute(
-            select(Model, Provider.name)
+            select(Model, Provider.name, Provider.mode)
             .join(Provider, Model.provider_id == Provider.id)
             .where(
                 Model.id.in_(allowed_ids),
@@ -185,13 +199,43 @@ async def list_available_models(
         "object": "list",
         "data": [
             {
-                "id": model.name,
+                "id": model.model_name,
                 "object": "model",
+                "display_name": model.display_name,
                 "created": int(model.created_at.timestamp()),
                 "owned_by": provider_name,
                 "is_default": model.is_default,
+                "supports_streaming": provider_mode == "openai_compatible",
             }
-            for model, provider_name in rows
+            for model, provider_name, provider_mode in rows
         ],
     }
 
+
+@router.get("/usage/me")
+async def get_my_usage(
+    creds: HTTPAuthorizationCredentials | None = Security(client_bearer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    raw_key = _require_bearer_key(creds)
+    api_key = await authenticate_api_key(db, raw_key)
+    quota_used, quota_reset_at = await reset_quota_if_due(db, api_key)
+    effective_rpm = (
+        api_key.rpm_limit
+        if api_key.rpm_limit is not None
+        else api_key.role.default_rpm_limit
+    )
+
+    return {
+        "owner_label": api_key.owner_label,
+        "key_prefix": api_key.key_prefix,
+        "role_name": api_key.role.name,
+        "quota_period": api_key.quota_period,
+        "quota_timezone": api_key.quota_timezone,
+        "quota_limit": api_key.quota_limit,
+        "quota_used": quota_used,
+        "quota_remaining": max(0, api_key.quota_limit - quota_used),
+        "quota_reset_at": quota_reset_at,
+        "rpm_limit": effective_rpm,
+        "expires_at": api_key.expires_at,
+    }

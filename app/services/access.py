@@ -1,14 +1,45 @@
+import math
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.config import get_settings
 from app.core.errors import GatewayError
 from app.core.security import hash_api_key
 from app.db.models import ApiKey, Model, Provider, RequestLog, Role
 from app.db.session import AsyncSessionLocal
+
+
+def compute_next_reset(now_utc: datetime, period: str, tz_name: str) -> datetime:
+    tz = ZoneInfo(tz_name)
+    local_now = now_utc.astimezone(tz)
+    if period == "daily":
+        next_local = (local_now + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    else:
+        if local_now.month == 12:
+            next_local = local_now.replace(
+                year=local_now.year + 1,
+                month=1,
+                day=1,
+                hour=0,
+                minute=0,
+                second=0,
+                microsecond=0,
+            )
+        else:
+            next_local = local_now.replace(
+                month=local_now.month + 1,
+                day=1,
+                hour=0,
+                minute=0,
+                second=0,
+                microsecond=0,
+            )
+    return next_local.astimezone(UTC)
 
 
 async def authenticate_api_key(db: AsyncSession, raw_key: str) -> ApiKey:
@@ -21,23 +52,30 @@ async def authenticate_api_key(db: AsyncSession, raw_key: str) -> ApiKey:
     if api_key is None:
         raise GatewayError(
             status_code=401,
-            code="invalid_api_key",
+            code="INVALID_API_KEY",
             message="Invalid API key",
-            error_type="authentication_error",
+            retryable=False,
         )
     if not api_key.is_active or api_key.revoked_at is not None:
         raise GatewayError(
             status_code=401,
-            code="api_key_revoked",
+            code="API_KEY_REVOKED",
             message="API key has been revoked or deactivated",
-            error_type="authentication_error",
+            retryable=False,
         )
     if api_key.expires_at is not None and api_key.expires_at <= datetime.now(UTC):
         raise GatewayError(
             status_code=401,
-            code="api_key_expired",
+            code="API_KEY_EXPIRED",
             message="API key has expired",
-            error_type="authentication_error",
+            retryable=False,
+        )
+    if not api_key.role.is_active:
+        raise GatewayError(
+            status_code=403,
+            code="ROLE_INACTIVE",
+            message=f"Role '{api_key.role.name}' is currently inactive",
+            retryable=False,
         )
     return api_key
 
@@ -59,121 +97,207 @@ async def resolve_model(
         if model is None:
             raise GatewayError(
                 status_code=404,
-                code="default_model_not_found",
+                code="DEFAULT_MODEL_NOT_FOUND",
                 message="No active default model configured",
-                error_type="invalid_request_error",
+                retryable=False,
             )
     else:
         model = (
             await db.execute(
                 select(Model)
-                .where(Model.name == name, Model.is_active.is_(True))
+                .where(Model.model_name == name, Model.is_active.is_(True))
                 .options(selectinload(Model.provider))
             )
         ).scalar_one_or_none()
         if model is None:
             raise GatewayError(
                 status_code=404,
-                code="model_not_found",
+                code="MODEL_NOT_FOUND",
                 message=f"Model '{name}' not found or inactive",
-                error_type="invalid_request_error",
+                retryable=False,
             )
 
     if not model.provider.is_active:
         raise GatewayError(
             status_code=503,
-            code="provider_inactive",
+            code="PROVIDER_INACTIVE",
             message=f"Provider '{model.provider.name}' is currently inactive",
-            error_type="server_error",
+            retryable=True,
         )
 
     allowed_ids = {m.id for m in api_key.role.models}
     if model.id not in allowed_ids:
         raise GatewayError(
             status_code=403,
-            code="model_not_allowed",
-            message=f"Role '{api_key.role.name}' cannot access model '{model.name}'",
-            error_type="permission_error",
+            code="MODEL_NOT_ALLOWED",
+            message=f"Role '{api_key.role.name}' cannot access model '{model.model_name}'",
+            retryable=False,
         )
     return model, model.provider
+
+
+async def reset_quota_if_due(
+    db: AsyncSession,
+    api_key: ApiKey,
+    now: datetime | None = None,
+) -> tuple[int, datetime]:
+    current = now or datetime.now(UTC)
+    next_reset = compute_next_reset(
+        current, api_key.quota_period, api_key.quota_timezone
+    )
+    row = (
+        await db.execute(
+            text(
+                """
+                UPDATE api_keys
+                SET
+                    quota_used = CASE
+                        WHEN quota_reset_at IS NOT NULL AND quota_reset_at <= :now
+                        THEN 0
+                        ELSE quota_used
+                    END,
+                    quota_reset_at = :next_reset
+                WHERE id = :key_id
+                  AND (quota_reset_at IS NULL OR quota_reset_at <= :now)
+                RETURNING quota_used, quota_reset_at
+                """
+            ),
+            {"key_id": api_key.id, "now": current, "next_reset": next_reset},
+        )
+    ).first()
+    await db.commit()
+
+    if row is not None:
+        return int(row.quota_used), row.quota_reset_at
+
+    refreshed = (
+        await db.execute(
+            select(ApiKey.quota_used, ApiKey.quota_reset_at).where(
+                ApiKey.id == api_key.id
+            )
+        )
+    ).one()
+    return int(refreshed.quota_used), refreshed.quota_reset_at
+
+
+async def enforce_quota(db: AsyncSession, api_key: ApiKey) -> None:
+    quota_used, _ = await reset_quota_if_due(db, api_key)
+    if quota_used >= api_key.quota_limit:
+        raise GatewayError(
+            status_code=429,
+            code="QUOTA_EXCEEDED",
+            message=f"Token quota exceeded ({quota_used}/{api_key.quota_limit})",
+            retryable=False,
+            retry_after=None,
+        )
 
 
 async def enforce_rpm_limit(db: AsyncSession, api_key: ApiKey) -> None:
     limit = (
         api_key.rpm_limit
-        or api_key.role.rpm_limit
-        or get_settings().default_rpm_limit
+        if api_key.rpm_limit is not None
+        else api_key.role.default_rpm_limit
     )
     now = datetime.now(UTC)
-    cutoff = now - timedelta(seconds=60)
 
-    result = await db.execute(
-        text(
-            """
-            UPDATE api_keys
-            SET
-                rpm_window_start = CASE
-                    WHEN rpm_window_start IS NULL OR rpm_window_start <= :cutoff
-                    THEN :now
-                    ELSE rpm_window_start
-                END,
-                rpm_count = CASE
-                    WHEN rpm_window_start IS NULL OR rpm_window_start <= :cutoff
-                    THEN 1
-                    ELSE rpm_count + 1
-                END,
-                last_used_at = :now
-            WHERE id = :key_id
-              AND (
-                  rpm_window_start IS NULL
-                  OR rpm_window_start <= :cutoff
-                  OR rpm_count < :limit
-              )
-            RETURNING rpm_count
-            """
-        ),
-        {"key_id": api_key.id, "now": now, "cutoff": cutoff, "limit": limit},
-    )
-    row = result.first()
+    # NULL = ไม่จำกัดตาม SRS
+    if limit is None:
+        await db.execute(
+            text("UPDATE api_keys SET last_used_at = :now WHERE id = :key_id"),
+            {"key_id": api_key.id, "now": now},
+        )
+        await db.commit()
+        return
+
+    cutoff = now - timedelta(seconds=60)
+    row = (
+        await db.execute(
+            text(
+                """
+                UPDATE api_keys
+                SET
+                    rpm_window_start = CASE
+                        WHEN rpm_window_start IS NULL OR rpm_window_start <= :cutoff
+                        THEN :now
+                        ELSE rpm_window_start
+                    END,
+                    rpm_count = CASE
+                        WHEN rpm_window_start IS NULL OR rpm_window_start <= :cutoff
+                        THEN 1
+                        ELSE rpm_count + 1
+                    END,
+                    last_used_at = :now
+                WHERE id = :key_id
+                  AND (
+                      rpm_window_start IS NULL
+                      OR rpm_window_start <= :cutoff
+                      OR rpm_count < :limit
+                  )
+                RETURNING rpm_count
+                """
+            ),
+            {"key_id": api_key.id, "now": now, "cutoff": cutoff, "limit": limit},
+        )
+    ).first()
     await db.commit()
 
     if row is None:
+        window_start = (
+            await db.execute(
+                select(ApiKey.rpm_window_start).where(ApiKey.id == api_key.id)
+            )
+        ).scalar_one_or_none()
+        retry_after = (
+            max(1, math.ceil(60 - (now - window_start).total_seconds()))
+            if window_start is not None
+            else 60
+        )
         raise GatewayError(
             status_code=429,
-            code="rate_limit_exceeded",
+            code="RATE_LIMITED",
             message=f"Rate limit exceeded ({limit} requests per minute)",
-            error_type="rate_limit_error",
+            retryable=True,
+            retry_after=retry_after,
         )
+
+
+async def add_quota_usage(api_key_id: int, tokens: int) -> None:
+    if tokens <= 0:
+        return
+    async with AsyncSessionLocal() as quota_db:
+        await quota_db.execute(
+            text(
+                "UPDATE api_keys SET quota_used = quota_used + :tokens WHERE id = :key_id"
+            ),
+            {"key_id": api_key_id, "tokens": tokens},
+        )
+        await quota_db.commit()
 
 
 async def save_request_log(
     *,
+    request_id: str,
     api_key_id: int | None,
-    role_name: str | None,
-    provider_name: str | None,
-    model_name: str | None,
-    upstream_model: str | None,
+    model_id: int | None,
+    provider_id: int | None,
     is_stream: bool,
     status_code: int,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    total_tokens: int = 0,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
     latency_ms: int = 0,
     error_code: str | None = None,
 ) -> None:
     async with AsyncSessionLocal() as log_db:
         log_db.add(
             RequestLog(
+                request_id=request_id,
                 api_key_id=api_key_id,
-                role_name=role_name,
-                provider_name=provider_name,
-                model_name=model_name,
-                upstream_model=upstream_model,
+                model_id=model_id,
+                provider_id=provider_id,
                 is_stream=is_stream,
                 status_code=status_code,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
                 latency_ms=latency_ms,
                 error_code=error_code,
             )

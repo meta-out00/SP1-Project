@@ -21,6 +21,7 @@ from app.schemas.admin import (
     RoleCreate,
     RoleOut,
 )
+from app.services.access import compute_next_reset
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -30,7 +31,7 @@ def _err(status_code: int, code: str, message: str) -> GatewayError:
         status_code=status_code,
         code=code,
         message=message,
-        error_type="invalid_request_error",
+        retryable=False,
     )
 
 
@@ -39,8 +40,9 @@ def _to_model_out(m: Model, provider_name: str) -> ModelOut:
         id=m.id,
         provider_id=m.provider_id,
         provider_name=provider_name,
-        name=m.name,
-        upstream_model=m.upstream_model,
+        model_name=m.model_name,
+        display_name=m.display_name,
+        real_model_name=m.real_model_name,
         is_default=m.is_default,
         is_active=m.is_active,
         created_at=m.created_at,
@@ -48,33 +50,44 @@ def _to_model_out(m: Model, provider_name: str) -> ModelOut:
     )
 
 
-def _to_role_out(r: Role, models: list[Model]) -> RoleOut:
+def _to_role_out(
+    r: Role, model_ids: list[int], model_names: list[str]
+) -> RoleOut:
     return RoleOut(
         id=r.id,
         name=r.name,
-        description=r.description,
-        rpm_limit=r.rpm_limit,
-        model_ids=[m.id for m in models],
-        model_names=[m.name for m in models],
+        display_name=r.display_name,
+        default_quota_period=r.default_quota_period,
+        default_quota_timezone=r.default_quota_timezone,
+        default_quota_limit=r.default_quota_limit,
+        default_rpm_limit=r.default_rpm_limit,
+        is_active=r.is_active,
+        model_ids=model_ids,
+        model_names=model_names,
         created_at=r.created_at,
+        updated_at=r.updated_at,
     )
 
 
 def _to_key_out(k: ApiKey, role_name: str) -> ApiKeyOut:
     return ApiKeyOut(
         id=k.id,
-        name=k.name,
+        owner_label=k.owner_label,
         key_prefix=k.key_prefix,
         role_id=k.role_id,
         role_name=role_name,
-        is_active=k.is_active,
-        revoked_at=k.revoked_at,
-        expires_at=k.expires_at,
-        rpm_limit=k.rpm_limit,
+        quota_period=k.quota_period,
+        quota_timezone=k.quota_timezone,
         quota_limit=k.quota_limit,
         quota_used=k.quota_used,
+        quota_reset_at=k.quota_reset_at,
+        rpm_limit=k.rpm_limit,
+        expires_at=k.expires_at,
+        is_active=k.is_active,
+        revoked_at=k.revoked_at,
         last_used_at=k.last_used_at,
         created_at=k.created_at,
+        updated_at=k.updated_at,
     )
 
 
@@ -83,12 +96,14 @@ async def _validate_models(db: AsyncSession, model_ids: list[int]) -> list[Model
     if not unique_ids:
         return []
     rows = (
-        await db.execute(select(Model).where(Model.id.in_(unique_ids)).order_by(Model.id))
+        await db.execute(
+            select(Model).where(Model.id.in_(unique_ids)).order_by(Model.id)
+        )
     ).scalars().all()
     found = {m.id for m in rows}
     missing = [mid for mid in unique_ids if mid not in found]
     if missing:
-        raise _err(404, "model_not_found", f"Model IDs not found: {missing}")
+        raise _err(404, "MODEL_NOT_FOUND", f"Model IDs not found: {missing}")
     return list(rows)
 
 
@@ -114,26 +129,39 @@ async def create_model(
 ) -> ModelOut:
     provider = await db.get(Provider, payload.provider_id)
     if provider is None:
-        raise _err(404, "provider_not_found", f"Provider id={payload.provider_id} not found")
+        raise _err(
+            404, "PROVIDER_NOT_FOUND", f"Provider id={payload.provider_id} not found"
+        )
+
+    provider_name = provider.name
+    model_name = payload.model_name.strip()
 
     if payload.is_default:
-        await db.execute(update(Model).values(is_default=False))
+        await db.execute(
+            update(Model).where(Model.is_default.is_(True)).values(is_default=False)
+        )
 
     model = Model(
         provider_id=provider.id,
-        name=payload.name.strip(),
-        upstream_model=payload.upstream_model.strip(),
+        model_name=model_name,
+        display_name=payload.display_name.strip() if payload.display_name else None,
+        real_model_name=payload.real_model_name.strip(),
         is_default=payload.is_default,
         is_active=payload.is_active,
     )
     db.add(model)
     try:
+        await db.flush()
+        # FR-12 / FR-16: ตั้ง is_default แล้วต้องเปิดสิทธิ์ให้ทุกกลุ่มใช้งานได้
+        if payload.is_default:
+            role_ids = (await db.execute(select(Role.id))).scalars().all()
+            db.add_all([RoleModel(role_id=rid, model_id=model.id) for rid in role_ids])
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise _err(409, "model_name_exists", f"Model '{model.name}' already exists")
+        raise _err(409, "MODEL_NAME_EXISTS", f"Model '{model_name}' already exists")
     await db.refresh(model)
-    return _to_model_out(model, provider.name)
+    return _to_model_out(model, provider_name)
 
 
 # --- Roles ---
@@ -145,7 +173,17 @@ async def list_roles(
     rows = (
         await db.execute(select(Role).options(selectinload(Role.models)).order_by(Role.id))
     ).scalars().all()
-    return [_to_role_out(r, sorted(r.models, key=lambda m: m.id)) for r in rows]
+    results: list[RoleOut] = []
+    for r in rows:
+        sorted_models = sorted(r.models, key=lambda m: m.id)
+        results.append(
+            _to_role_out(
+                r,
+                [m.id for m in sorted_models],
+                [m.model_name for m in sorted_models],
+            )
+        )
+    return results
 
 
 @router.post("/roles", response_model=RoleOut, status_code=201)
@@ -155,21 +193,39 @@ async def create_role(
     db: AsyncSession = Depends(get_db),
 ) -> RoleOut:
     models = await _validate_models(db, payload.model_ids)
+    # FR-12: แนบโมเดลเริ่มต้นกลางให้กลุ่มใหม่อัตโนมัติหากยังไม่อยู่ใน model_ids
+    default_model = (
+        await db.execute(
+            select(Model).where(Model.is_default.is_(True), Model.is_active.is_(True))
+        )
+    ).scalars().first()
+    if default_model is not None and all(m.id != default_model.id for m in models):
+        models.append(default_model)
+        models.sort(key=lambda m: m.id)
+
+    name = payload.name.strip()
+    model_ids = [m.id for m in models]
+    model_names = [m.model_name for m in models]
+
     role = Role(
-        name=payload.name.strip(),
-        description=payload.description.strip() if payload.description else None,
-        rpm_limit=payload.rpm_limit,
+        name=name,
+        display_name=payload.display_name.strip() if payload.display_name else name,
+        default_quota_period=payload.default_quota_period,
+        default_quota_timezone=payload.default_quota_timezone,
+        default_quota_limit=payload.default_quota_limit,
+        default_rpm_limit=payload.default_rpm_limit,
+        is_active=payload.is_active,
     )
     db.add(role)
     try:
         await db.flush()
-        db.add_all([RoleModel(role_id=role.id, model_id=m.id) for m in models])
+        db.add_all([RoleModel(role_id=role.id, model_id=mid) for mid in model_ids])
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise _err(409, "role_name_exists", f"Role '{role.name}' already exists")
+        raise _err(409, "ROLE_NAME_EXISTS", f"Role '{name}' already exists")
     await db.refresh(role)
-    return _to_role_out(role, models)
+    return _to_role_out(role, model_ids, model_names)
 
 
 # --- API Keys ---
@@ -194,23 +250,38 @@ async def create_api_key(
 ) -> ApiKeyCreatedOut:
     role = await db.get(Role, payload.role_id)
     if role is None:
-        raise _err(404, "role_not_found", f"Role id={payload.role_id} not found")
+        raise _err(404, "ROLE_NOT_FOUND", f"Role id={payload.role_id} not found")
+
+    role_name = role.name
+    quota_period = payload.quota_period or role.default_quota_period
+    quota_timezone = payload.quota_timezone or role.default_quota_timezone
+    quota_limit = (
+        payload.quota_limit
+        if payload.quota_limit is not None
+        else role.default_quota_limit
+    )
 
     raw_key = generate_virtual_api_key()
     key = ApiKey(
-        name=payload.name.strip(),
+        role_id=role.id,
+        owner_label=payload.owner_label.strip(),
         key_prefix=raw_key[:10],
         key_hash=hash_api_key(raw_key),
-        role_id=role.id,
-        is_active=True,
+        quota_period=quota_period,
+        quota_timezone=quota_timezone,
+        quota_limit=quota_limit,
+        quota_used=0,
+        quota_reset_at=compute_next_reset(
+            datetime.now(UTC), quota_period, quota_timezone
+        ),
         rpm_limit=payload.rpm_limit,
-        quota_limit=payload.quota_limit,
         expires_at=payload.expires_at,
+        is_active=True,
     )
     db.add(key)
     await db.commit()
     await db.refresh(key)
-    return ApiKeyCreatedOut(**_to_key_out(key, role.name).model_dump(), api_key=raw_key)
+    return ApiKeyCreatedOut(**_to_key_out(key, role_name).model_dump(), api_key=raw_key)
 
 
 @router.post("/api-keys/{key_id}/revoke", response_model=ApiKeyOut)
@@ -225,26 +296,42 @@ async def revoke_api_key(
         )
     ).scalar_one_or_none()
     if key is None:
-        raise _err(404, "api_key_not_found", f"API key id={key_id} not found")
+        raise _err(404, "API_KEY_NOT_FOUND", f"API key id={key_id} not found")
 
+    role_name = key.role.name
     key.is_active = False
     if key.revoked_at is None:
         key.revoked_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(key)
-    return _to_key_out(key, key.role.name)
+    return _to_key_out(key, role_name)
 
 
-# --- Logs ---
-@router.get("/logs", response_model=list[RequestLogOut])
-async def list_logs(
+# --- Usage Logs ---
+@router.get("/usage-logs", response_model=list[RequestLogOut])
+async def list_usage_logs(
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    api_key_id: int | None = None,
+    model_id: int | None = None,
     status_code: int | None = None,
+    error_code: str | None = None,
     _admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[RequestLogOut]:
-    stmt = select(RequestLog).order_by(RequestLog.id.desc()).limit(limit)
+    stmt = (
+        select(RequestLog)
+        .order_by(RequestLog.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    if api_key_id is not None:
+        stmt = stmt.where(RequestLog.api_key_id == api_key_id)
+    if model_id is not None:
+        stmt = stmt.where(RequestLog.model_id == model_id)
     if status_code is not None:
         stmt = stmt.where(RequestLog.status_code == status_code)
+    if error_code is not None and error_code.strip():
+        stmt = stmt.where(RequestLog.error_code == error_code.strip())
     rows = (await db.execute(stmt)).scalars().all()
     return [RequestLogOut.model_validate(row) for row in rows]
