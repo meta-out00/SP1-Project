@@ -14,22 +14,22 @@ async def main() -> None:
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
-            select(AdminUser).where(AdminUser.email == settings.admin_email)
+            select(AdminUser).where(AdminUser.username == settings.admin_username)
         )
         existing = result.scalar_one_or_none()
 
         if existing is None:
             db.add(
                 AdminUser(
-                    email=settings.admin_email,
+                    username=settings.admin_username,
                     password_hash=hash_password(settings.admin_password),
                     is_active=True,
                 )
             )
             await db.commit()
-            print(f"[add] admin_user: {settings.admin_email}")
+            print(f"[add] admin_user: {settings.admin_username}")
         else:
-            print(f"[skip] admin_user: {settings.admin_email}")
+            print(f"[skip] admin_user: {settings.admin_username}")
 
     await engine.dispose()
 

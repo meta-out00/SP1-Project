@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
@@ -8,9 +10,11 @@ class GatewayError(Exception):
         status_code: int,
         code: str,
         message: str,
-        error_type: str = "gateway_error",
+        error_type: str | None = None,
         provider: str | None = None,
         request_id: str | None = None,
+        retryable: bool | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -18,24 +22,23 @@ class GatewayError(Exception):
         self.message = message
         self.error_type = error_type
         self.provider = provider
-        self.request_id = request_id
+        self.request_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        self.retryable = (
+            retryable if retryable is not None else status_code in (429, 502, 503, 504)
+        )
+        self.retry_after = retry_after
 
-    def to_payload(self) -> dict[str, dict[str, str | None]]:
+    def to_payload(self) -> dict[str, str | bool | int | None]:
         return {
-            "error": {
-                "code": self.code,
-                "message": self.message,
-                "type": self.error_type,
-                "provider": self.provider,
-                "request_id": self.request_id,
-            }
+            "request_id": self.request_id,
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.retryable,
+            "retry_after": self.retry_after,
         }
 
 
 async def gateway_error_handler(
-    request: Request, exc: GatewayError
+    _request: Request, exc: GatewayError
 ) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content=exc.to_payload(),
-    )
+    return JSONResponse(status_code=exc.status_code, content=exc.to_payload())

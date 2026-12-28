@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = Field(default=60, gt=0)
     fernet_key: str
     default_rpm_limit: int = Field(default=60, gt=0)
-    admin_email: str
+    admin_username: str
     admin_password: str = Field(min_length=8)
 
 

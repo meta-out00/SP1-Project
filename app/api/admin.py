@@ -76,7 +76,7 @@ async def admin_login(
 ) -> AdminLoginResponse:
     result = await db.execute(
         select(AdminUser).where(
-            AdminUser.email == payload.email,
+            AdminUser.username == payload.username,
             AdminUser.is_active.is_(True),
         )
     )
@@ -85,11 +85,11 @@ async def admin_login(
         raise GatewayError(
             status_code=401,
             code="invalid_credentials",
-            message="Invalid email or password",
+            message="Invalid username or password",
             error_type="authentication_error",
         )
 
-    token = create_access_token(str(admin.id), {"email": admin.email})
+    token = create_access_token(str(admin.id), {"username": admin.username})
     return AdminLoginResponse(
         access_token=token,
         expires_in_minutes=get_settings().jwt_expire_minutes,

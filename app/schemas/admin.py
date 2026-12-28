@@ -10,7 +10,7 @@ AuthMode = Literal["none", "bearer", "header", "query"]
 
 
 class AdminLoginRequest(BaseModel):
-    email: str = Field(min_length=1)
+    username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1)
 
 
