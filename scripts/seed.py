@@ -8,27 +8,6 @@ from app.core.config import get_settings
 from app.core.security import hash_password
 from app.db.models import AdminUser, Model, Provider, Role, RoleModel
 from app.db.session import AsyncSessionLocal, engine, init_db
-from app.schemas.mapping import DynamicMapping
-
-CUSTOM_MAPPING: dict[str, Any] = {
-    "request_template": {
-        "model_id": "{{model}}",
-        "prompt_items": "{{messages}}",
-        "temperature": "{{temperature}}",
-    },
-    "message_item_template": {"speaker": "{{role}}", "text": "{{content}}"},
-    "role_map": {"user": "human", "assistant": "ai"},
-    "response": {
-        "content": "$.result.reply_text",
-        "finish_reason": "$.result.stop_code",
-        "blocked": "$.result.blocked",
-        "prompt_tokens": "$.stats.in_tok",
-        "completion_tokens": "$.stats.out_tok",
-        "error_message": "$.err.detail",
-    },
-    "finish_reason_map": {"done": "stop", "safety_stop": "content_filter"},
-    "omit_null": True,
-}
 
 DEMO_PROVIDERS: list[dict[str, Any]] = [
     {
@@ -37,13 +16,6 @@ DEMO_PROVIDERS: list[dict[str, Any]] = [
         "base_url": "http://127.0.0.1:8001",
         "endpoint_path": "/v1/chat/completions",
         "mapping": {},
-    },
-    {
-        "name": "mock-custom",
-        "mode": "dynamic_json",
-        "base_url": "http://127.0.0.1:8002",
-        "endpoint_path": "/custom/generate",
-        "mapping": CUSTOM_MAPPING,
     },
 ]
 
@@ -54,13 +26,6 @@ DEMO_MODELS: list[dict[str, Any]] = [
         "display_name": "Mock GPT",
         "real_model_name": "mock-gpt",
         "is_default": True,
-    },
-    {
-        "provider_name": "mock-custom",
-        "model_name": "mock-custom/fast",
-        "display_name": "Mock Custom",
-        "real_model_name": "custom-fast",
-        "is_default": False,
     },
 ]
 
@@ -81,7 +46,7 @@ DEMO_ROLES: list[dict[str, Any]] = [
         "default_quota_timezone": "Asia/Bangkok",
         "default_quota_limit": 500_000,
         "default_rpm_limit": None,
-        "model_names": ["mock-openai/gpt", "mock-custom/fast"],
+        "model_names": ["mock-openai/gpt"],
     },
 ]
 
@@ -115,19 +80,13 @@ async def seed_providers(db: AsyncSession) -> dict[str, Provider]:
             providers[spec["name"]] = existing
             continue
 
-        mapping = spec["mapping"]
-        if spec["mode"] == "dynamic_json":
-            mapping = DynamicMapping.model_validate(mapping).model_dump(
-                exclude_none=True
-            )
-
         provider = Provider(
             name=spec["name"],
             mode=spec["mode"],
             base_url=spec["base_url"],
             endpoint_path=spec["endpoint_path"],
             auth_mode="none",
-            mapping=mapping,
+            mapping=spec["mapping"],
             is_active=True,
         )
         db.add(provider)
