@@ -1,7 +1,9 @@
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
+
+from app.core.errors import GatewayError
 
 
 @dataclass
@@ -22,7 +24,6 @@ class NormalizedRequest:
     model: str
     messages: list[dict[str, Any]]
     stream: bool = False
-    include_usage: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
 
@@ -42,9 +43,51 @@ class NormalizedResponse:
     )
 
 
+def _parse_retry_after(value: str | None) -> int | None:
+    # รองรับเฉพาะแบบจำนวนวินาที (ไม่รองรับแบบวันที่)
+    if value and value.strip().isdecimal():
+        return int(value.strip())
+    return None
+
+
 class BaseProvider(ABC):
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
+
+    def _upstream_error(
+        self, status_code: int, detail: str, retry_after: str | None = None
+    ) -> GatewayError:
+        """แปลง HTTP error ของค่ายเป็นรหัสกลาง โดยเก็บข้อความดิบไว้ใน detail เท่านั้น"""
+        retryable = False
+        wait: int | None = None
+        if status_code == 400:
+            out_status, code = 400, "UPSTREAM_BAD_REQUEST"
+            message = "Upstream provider rejected the request"
+        elif status_code in (401, 403):
+            out_status, code = 502, "UPSTREAM_AUTH_ERROR"
+            message = "Upstream provider authentication failed"
+        elif status_code == 429:
+            out_status, code = 429, "UPSTREAM_RATE_LIMITED"
+            message = "Upstream provider is rate limiting requests"
+            retryable, wait = True, _parse_retry_after(retry_after)
+        elif status_code >= 500:
+            out_status, code = 502, "UPSTREAM_SERVER_ERROR"
+            message = "Upstream provider is currently unavailable"
+            retryable, wait = True, _parse_retry_after(retry_after)
+        else:
+            out_status, code = 502, "UPSTREAM_ERROR"
+            message = "Upstream provider returned an error"
+            retryable = status_code == 408
+        return GatewayError(
+            status_code=out_status,
+            code=code,
+            message=message,
+            error_type="upstream_error",
+            provider=self.config.name,
+            retryable=retryable,
+            retry_after=wait,
+            detail=f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}",
+        )
 
     @abstractmethod
     async def chat(self, req: NormalizedRequest) -> NormalizedResponse:
@@ -53,5 +96,5 @@ class BaseProvider(ABC):
     @abstractmethod
     def chat_stream(
         self, req: NormalizedRequest
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         pass

@@ -1,11 +1,16 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 import httpx
 
 from app.core.errors import GatewayError
 from app.providers.base import BaseProvider, NormalizedRequest, NormalizedResponse
+
+
+class _StreamOptionsRejected(Exception):
+    pass
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -30,13 +35,16 @@ class OpenAICompatibleProvider(BaseProvider):
 
         return headers, params
 
-    def _build_payload(self, req: NormalizedRequest, stream: bool) -> dict[str, Any]:
+    def _build_payload(
+        self, req: NormalizedRequest, stream: bool, ask_usage: bool = True
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": req.model,
             "messages": req.messages,
             "stream": stream,
         }
-        if stream and req.include_usage:
+        # ขอยอดโทเค็นเสมอเพื่อใช้ตัดโควตา แม้ผู้ใช้ไม่ได้ขอ
+        if stream and ask_usage:
             payload["stream_options"] = {"include_usage": True}
         if req.temperature is not None:
             payload["temperature"] = req.temperature
@@ -58,8 +66,10 @@ class OpenAICompatibleProvider(BaseProvider):
             "total_tokens": total_tokens,
         }
 
-    def _raise_upstream_error(self, status_code: int, raw_body: bytes) -> None:
-        message = f"Upstream provider returned HTTP {status_code}"
+    def _raise_upstream_error(
+        self, status_code: int, raw_body: bytes, retry_after: str | None = None
+    ) -> None:
+        message = ""
         try:
             data = json.loads(raw_body.decode("utf-8", errors="replace"))
             if isinstance(data, dict) and isinstance(data.get("error"), dict):
@@ -69,24 +79,7 @@ class OpenAICompatibleProvider(BaseProvider):
         except ValueError:
             pass
 
-        if status_code == 400:
-            out_status, code = 400, "upstream_bad_request"
-        elif status_code in (401, 403):
-            out_status, code = 502, "upstream_auth_error"
-        elif status_code == 429:
-            out_status, code = 429, "rate_limit_exceeded"
-        elif status_code >= 500:
-            out_status, code = 502, "upstream_server_error"
-        else:
-            out_status, code = 502, "upstream_error"
-
-        raise GatewayError(
-            status_code=out_status,
-            code=code,
-            message=message,
-            error_type="upstream_error",
-            provider=self.config.name,
-        )
+        raise self._upstream_error(status_code, message, retry_after)
 
     async def chat(self, req: NormalizedRequest) -> NormalizedResponse:
         url = self._build_url()
@@ -101,7 +94,7 @@ class OpenAICompatibleProvider(BaseProvider):
         except httpx.TimeoutException:
             raise GatewayError(
                 status_code=504,
-                code="upstream_timeout",
+                code="UPSTREAM_TIMEOUT",
                 message="Upstream provider timed out",
                 error_type="upstream_error",
                 provider=self.config.name,
@@ -109,21 +102,24 @@ class OpenAICompatibleProvider(BaseProvider):
         except httpx.RequestError as exc:
             raise GatewayError(
                 status_code=502,
-                code="upstream_connection_error",
-                message=f"Could not connect to provider: {exc}",
+                code="UPSTREAM_CONNECTION_ERROR",
+                message="Could not connect to upstream provider",
+                detail=str(exc),
                 error_type="upstream_error",
                 provider=self.config.name,
             )
 
         if resp.status_code >= 400:
-            self._raise_upstream_error(resp.status_code, resp.content)
+            self._raise_upstream_error(
+                resp.status_code, resp.content, resp.headers.get("retry-after")
+            )
 
         try:
             data = resp.json()
         except ValueError:
             raise GatewayError(
                 status_code=502,
-                code="invalid_upstream_response",
+                code="INVALID_UPSTREAM_RESPONSE",
                 message="Upstream returned invalid JSON",
                 error_type="upstream_error",
                 provider=self.config.name,
@@ -132,7 +128,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if not isinstance(data, dict):
             raise GatewayError(
                 status_code=502,
-                code="invalid_upstream_response",
+                code="INVALID_UPSTREAM_RESPONSE",
                 message="Upstream response must be a JSON object",
                 error_type="upstream_error",
                 provider=self.config.name,
@@ -146,7 +142,7 @@ class OpenAICompatibleProvider(BaseProvider):
         ):
             raise GatewayError(
                 status_code=502,
-                code="invalid_upstream_response",
+                code="INVALID_UPSTREAM_RESPONSE",
                 message="Upstream response is missing choices",
                 error_type="upstream_error",
                 provider=self.config.name,
@@ -166,10 +162,34 @@ class OpenAICompatibleProvider(BaseProvider):
 
     async def chat_stream(
         self, req: NormalizedRequest
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         url = self._build_url()
         headers, params = self._build_auth()
         payload = self._build_payload(req, stream=True)
+        try:
+            async with aclosing(
+                self._stream_once(req, url, headers, params, payload)
+            ) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+            return
+        except _StreamOptionsRejected:
+            # บางค่ายไม่รู้จัก stream_options: ลองใหม่โดยไม่ขอยอด แล้วให้ระบบประมาณเอง
+            payload = self._build_payload(req, stream=True, ask_usage=False)
+        async with aclosing(
+            self._stream_once(req, url, headers, params, payload)
+        ) as chunks:
+            async for chunk in chunks:
+                yield chunk
+
+    async def _stream_once(
+        self,
+        req: NormalizedRequest,
+        url: str,
+        headers: dict[str, str],
+        params: dict[str, str],
+        payload: dict[str, Any],
+    ) -> AsyncGenerator[dict[str, Any], None]:
         saw_done = False
         saw_finish = False
 
@@ -180,7 +200,17 @@ class OpenAICompatibleProvider(BaseProvider):
                 ) as resp:
                     if resp.status_code >= 400:
                         await resp.aread()
-                        self._raise_upstream_error(resp.status_code, resp.content)
+                        if (
+                            resp.status_code in (400, 422)
+                            and "stream_options" in payload
+                            and b"stream_options" in resp.content
+                        ):
+                            raise _StreamOptionsRejected
+                        self._raise_upstream_error(
+                            resp.status_code,
+                            resp.content,
+                            resp.headers.get("retry-after"),
+                        )
 
                     async for line in resp.aiter_lines():
                         # ข้ามบรรทัดว่างและคอมเมนต์ SSE เช่น : keep-alive
@@ -197,7 +227,7 @@ class OpenAICompatibleProvider(BaseProvider):
                         except ValueError:
                             raise GatewayError(
                                 status_code=502,
-                                code="invalid_upstream_response",
+                                code="INVALID_UPSTREAM_RESPONSE",
                                 message="Upstream sent invalid SSE JSON chunk",
                                 error_type="upstream_error",
                                 provider=self.config.name,
@@ -214,8 +244,9 @@ class OpenAICompatibleProvider(BaseProvider):
                             )
                             raise GatewayError(
                                 status_code=502,
-                                code="upstream_stream_error",
-                                message=err_msg,
+                                code="UPSTREAM_STREAM_ERROR",
+                                message="Upstream provider failed mid-stream",
+                                detail=err_msg,
                                 error_type="upstream_error",
                                 provider=self.config.name,
                             )
@@ -258,7 +289,7 @@ class OpenAICompatibleProvider(BaseProvider):
         except httpx.TimeoutException:
             raise GatewayError(
                 status_code=504,
-                code="upstream_timeout",
+                code="UPSTREAM_TIMEOUT",
                 message="Upstream provider timed out",
                 error_type="upstream_error",
                 provider=self.config.name,
@@ -266,8 +297,9 @@ class OpenAICompatibleProvider(BaseProvider):
         except httpx.RequestError as exc:
             raise GatewayError(
                 status_code=502,
-                code="upstream_connection_error",
-                message=f"Could not connect to provider: {exc}",
+                code="UPSTREAM_CONNECTION_ERROR",
+                message="Could not connect to upstream provider",
+                detail=str(exc),
                 error_type="upstream_error",
                 provider=self.config.name,
             )
@@ -275,7 +307,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if not saw_done and not saw_finish:
             raise GatewayError(
                 status_code=502,
-                code="upstream_stream_incomplete",
+                code="UPSTREAM_STREAM_INCOMPLETE",
                 message="Upstream stream ended unexpectedly",
                 error_type="upstream_error",
                 provider=self.config.name,

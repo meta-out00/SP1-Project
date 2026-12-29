@@ -15,6 +15,7 @@ class GatewayError(Exception):
         request_id: str | None = None,
         retryable: bool | None = None,
         retry_after: int | None = None,
+        detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -27,6 +28,8 @@ class GatewayError(Exception):
             retryable if retryable is not None else status_code in (429, 502, 503, 504)
         )
         self.retry_after = retry_after
+        # ข้อความดิบจากค่ายปลายทาง: อาจมีค่าลับ ห้ามใส่ใน to_payload()
+        self.detail = detail
 
     def to_payload(self) -> dict[str, str | bool | int | None]:
         return {

@@ -14,7 +14,7 @@ def get_provider(config: ProviderConfig) -> BaseProvider:
     if provider_cls is None:
         raise GatewayError(
             status_code=500,
-            code="unsupported_provider_mode",
+            code="UNSUPPORTED_PROVIDER_MODE",
             message=f"Unsupported provider mode: '{config.mode}'",
             error_type="configuration_error",
             provider=config.name,

@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -10,6 +11,9 @@ from app.core.errors import GatewayError
 from app.core.security import hash_api_key
 from app.db.models import ApiKey, Model, Provider, RequestLog, Role
 from app.db.session import AsyncSessionLocal
+
+# จำนวนโทเค็นขาออกที่จองเมื่อผู้ใช้ไม่ส่ง max_tokens (ใช้จองเท่านั้น ไม่จำกัดคำตอบ)
+DEFAULT_OUTPUT_RESERVE = 1024
 
 
 def compute_next_reset(now_utc: datetime, period: str, tz_name: str) -> datetime:
@@ -180,16 +184,80 @@ async def reset_quota_if_due(
     return int(refreshed.quota_used), refreshed.quota_reset_at
 
 
-async def enforce_quota(db: AsyncSession, api_key: ApiKey) -> None:
+def estimate_tokens(text_value: str) -> int:
+    """ประมาณโทเค็นคร่าว ๆ: อังกฤษ ~4 ตัวอักษร/โทเค็น, ไทยและอื่น ๆ ~2 ตัวอักษร/โทเค็น"""
+    ascii_chars = sum(1 for ch in text_value if ch.isascii())
+    return math.ceil(ascii_chars / 4 + (len(text_value) - ascii_chars) / 2)
+
+
+@dataclass(frozen=True)
+class QuotaReservation:
+    api_key_id: int
+    tokens: int
+    reset_at: datetime | None
+
+
+async def reserve_quota(
+    db: AsyncSession, api_key: ApiKey, tokens: int
+) -> QuotaReservation:
+    """จองโควตาแบบ atomic ก่อนส่งไปค่ายปลายทาง ต้องปิดด้วย settle_quota เสมอ"""
     quota_used, _ = await reset_quota_if_due(db, api_key)
-    if quota_used >= api_key.quota_limit:
+    row = (
+        await db.execute(
+            text(
+                """
+                UPDATE api_keys
+                SET quota_used = quota_used + :tokens
+                WHERE id = :key_id AND quota_used + :tokens <= quota_limit
+                RETURNING quota_reset_at
+                """
+            ),
+            {"key_id": api_key.id, "tokens": tokens},
+        )
+    ).first()
+    await db.commit()
+    if row is None:
+        if quota_used >= api_key.quota_limit:
+            message = f"Token quota exceeded ({quota_used}/{api_key.quota_limit})"
+        else:
+            message = (
+                f"Not enough token quota for this request (needs about {tokens}); "
+                "try a smaller max_tokens"
+            )
         raise GatewayError(
             status_code=429,
             code="QUOTA_EXCEEDED",
-            message=f"Token quota exceeded ({quota_used}/{api_key.quota_limit})",
+            message=message,
             retryable=False,
             retry_after=None,
         )
+    return QuotaReservation(api_key.id, tokens, row.quota_reset_at)
+
+
+async def settle_quota(reservation: QuotaReservation, actual_tokens: int) -> None:
+    """แทนยอดที่จองด้วยยอดจริง (0 = คืนทั้งหมด)"""
+    async with AsyncSessionLocal() as quota_db:
+        await quota_db.execute(
+            text(
+                """
+                UPDATE api_keys
+                SET quota_used = CASE
+                    WHEN quota_reset_at IS NOT DISTINCT FROM :reset_at
+                    THEN GREATEST(0, quota_used + :delta)
+                    -- ขึ้นรอบใหม่ระหว่างประมวลผล: ยอดที่จองถูกล้างไปแล้ว
+                    ELSE quota_used + :actual
+                END
+                WHERE id = :key_id
+                """
+            ),
+            {
+                "key_id": reservation.api_key_id,
+                "reset_at": reservation.reset_at,
+                "delta": actual_tokens - reservation.tokens,
+                "actual": actual_tokens,
+            },
+        )
+        await quota_db.commit()
 
 
 async def enforce_rpm_limit(db: AsyncSession, api_key: ApiKey) -> None:
@@ -259,19 +327,6 @@ async def enforce_rpm_limit(db: AsyncSession, api_key: ApiKey) -> None:
             retryable=True,
             retry_after=retry_after,
         )
-
-
-async def add_quota_usage(api_key_id: int, tokens: int) -> None:
-    if tokens <= 0:
-        return
-    async with AsyncSessionLocal() as quota_db:
-        await quota_db.execute(
-            text(
-                "UPDATE api_keys SET quota_used = quota_used + :tokens WHERE id = :key_id"
-            ),
-            {"key_id": api_key_id, "tokens": tokens},
-        )
-        await quota_db.commit()
 
 
 async def save_request_log(

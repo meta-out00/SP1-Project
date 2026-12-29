@@ -18,7 +18,7 @@ async def get_current_admin(
     if creds is None or creds.scheme.lower() != "bearer":
         raise GatewayError(
             status_code=401,
-            code="missing_token",
+            code="MISSING_TOKEN",
             message="Missing Bearer token",
             error_type="authentication_error",
         )
@@ -29,7 +29,7 @@ async def get_current_admin(
     except (KeyError, TypeError, ValueError):
         raise GatewayError(
             status_code=401,
-            code="invalid_token",
+            code="INVALID_TOKEN",
             message="Invalid token subject",
             error_type="authentication_error",
         )
@@ -44,7 +44,7 @@ async def get_current_admin(
     if admin is None:
         raise GatewayError(
             status_code=401,
-            code="invalid_token",
+            code="INVALID_TOKEN",
             message="Admin user not found or inactive",
             error_type="authentication_error",
         )

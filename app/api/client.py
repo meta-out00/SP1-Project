@@ -3,7 +3,6 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Security
-from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,15 +14,22 @@ from app.db.session import get_db
 from app.providers.base import ProviderConfig
 from app.schemas.client import ChatCompletionRequest, ChatCompletionResponse
 from app.services.access import (
-    add_quota_usage,
+    DEFAULT_OUTPUT_RESERVE,
+    QuotaReservation,
     authenticate_api_key,
-    enforce_quota,
     enforce_rpm_limit,
+    reserve_quota,
     reset_quota_if_due,
     resolve_model,
     save_request_log,
+    settle_quota,
 )
-from app.services.chat import prepare_chat_stream, run_chat
+from app.services.chat import (
+    ChatStreamResponse,
+    estimate_input_tokens,
+    prepare_chat_stream,
+    run_chat,
+)
 
 router = APIRouter(prefix="/v1", tags=["client"])
 client_bearer = HTTPBearer(auto_error=False, scheme_name="GatewayApiKey")
@@ -68,12 +74,14 @@ async def chat_completions(
     req: ChatCompletionRequest,
     creds: HTTPAuthorizationCredentials | None = Security(client_bearer),
     db: AsyncSession = Depends(get_db),
-) -> ChatCompletionResponse | StreamingResponse:
+) -> ChatCompletionResponse | ChatStreamResponse:
     request_id = f"req_{uuid.uuid4().hex[:16]}"
     start = time.perf_counter()
     api_key_id: int | None = None
     model_id: int | None = None
     provider_id: int | None = None
+    # ยังไม่เป็น None = ยังต้องคืนโควตาที่จองไว้ใน finally
+    pending: QuotaReservation | None = None
 
     try:
         raw_key = _require_bearer_key(creds, request_id)
@@ -94,8 +102,12 @@ async def chat_completions(
                 retryable=False,
             )
 
-        # FR-10 & FR-09: เช็กโควตา -> เช็ก RPM (หลังผ่าน Auth/Model/Role แล้ว)
-        await enforce_quota(db, api_key)
+        # FR-10 & FR-09: จองโควตา -> เช็ก RPM (หลังผ่าน Auth/Model/Role แล้ว)
+        reservation = pending = await reserve_quota(
+            db,
+            api_key,
+            estimate_input_tokens(req) + (req.max_tokens or DEFAULT_OUTPUT_RESERVE),
+        )
         await enforce_rpm_limit(db, api_key)
 
         config = _to_provider_config(provider)
@@ -108,8 +120,7 @@ async def chat_completions(
             ) -> None:
                 in_tok = int(usage.get("prompt_tokens") or 0)
                 out_tok = int(usage.get("completion_tokens") or 0)
-                if api_key_id is not None and (in_tok + out_tok) > 0:
-                    await add_quota_usage(api_key_id, in_tok + out_tok)
+                await settle_quota(reservation, in_tok + out_tok)
                 await save_request_log(
                     request_id=request_id,
                     api_key_id=api_key_id,
@@ -123,26 +134,21 @@ async def chat_completions(
                     error_code=error_code,
                 )
 
-            stream_gen = await prepare_chat_stream(
+            response = await prepare_chat_stream(
                 req,
                 config,
                 model.real_model_name,
                 request_id=request_id,
                 on_complete=log_stream,
             )
-            return StreamingResponse(
-                stream_gen,
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                },
-            )
+            pending = None  # ChatStreamResponse รับช่วงสรุปโควตาต่อ
+            return response
 
         res = await run_chat(req, config, model.real_model_name)
         in_tok = res.usage.prompt_tokens
         out_tok = res.usage.completion_tokens
-        await add_quota_usage(api_key_id, in_tok + out_tok)
+        await settle_quota(reservation, in_tok + out_tok)
+        pending = None
         await save_request_log(
             request_id=request_id,
             api_key_id=api_key_id,
@@ -169,6 +175,9 @@ async def chat_completions(
             error_code=exc.code,
         )
         raise
+    finally:
+        if pending is not None:
+            await settle_quota(pending, 0)
 
 
 @router.get("/models")

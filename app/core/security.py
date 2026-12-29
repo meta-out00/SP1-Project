@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import bcrypt
 import jwt
@@ -49,7 +51,7 @@ def decrypt_secret(token: str) -> str:
     except InvalidToken:
         raise GatewayError(
             status_code=500,
-            code="secret_decrypt_failed",
+            code="SECRET_DECRYPT_FAILED",
             message="Failed to decrypt stored provider secret",
             error_type="configuration_error",
         )
@@ -98,14 +100,14 @@ def decode_access_token(token: str) -> dict[str, Any]:
     except jwt.ExpiredSignatureError:
         raise GatewayError(
             status_code=401,
-            code="token_expired",
+            code="TOKEN_EXPIRED",
             message="Access token has expired",
             error_type="authentication_error",
         )
     except jwt.InvalidTokenError:
         raise GatewayError(
             status_code=401,
-            code="invalid_token",
+            code="INVALID_TOKEN",
             message="Invalid access token",
             error_type="authentication_error",
         )
@@ -128,3 +130,14 @@ def redact_secrets(data: Any) -> Any:
     if isinstance(data, list):
         return [redact_secrets(item) for item in data]
     return data
+
+
+_BEARER_RE = re.compile(r"(bearer\s+)[^\s\"',}]+", re.IGNORECASE)
+
+
+def redact_text(value: str, secret: str | None) -> str:
+    """ปิดบังคีย์ค่ายที่อาจถูกสะท้อนกลับมาในเนื้อข้อความ"""
+    if secret:
+        for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            value = value.replace(form, "***")
+    return _BEARER_RE.sub(r"\1***", value)

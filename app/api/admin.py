@@ -16,6 +16,7 @@ from app.core.security import (
     decrypt_secret,
     encrypt_secret,
     redact_secrets,
+    redact_text,
     verify_password,
 )
 from app.db.models import AdminUser, Provider
@@ -165,8 +166,11 @@ async def test_provider(
     req = body or ProviderTestRequest()
     start = time.perf_counter()
 
+    secret: str | None = None
     try:
-        adapter = get_provider(_to_provider_config(provider))
+        config = _to_provider_config(provider)
+        secret = config.api_key
+        adapter = get_provider(config)
         res = await adapter.chat(
             NormalizedRequest(
                 model=req.model,
@@ -174,13 +178,18 @@ async def test_provider(
             )
         )
     except GatewayError as exc:
+        # แอดมินเห็นรายละเอียดจริงจากค่าย (ปิดคีย์แล้ว) ส่วนผู้ใช้เห็นแค่ข้อความกลาง
+        error = exc.to_payload()
+        error["message"] = redact_text(
+            f"{exc.message} ({exc.detail})" if exc.detail else exc.message, secret
+        )
         return {
             "ok": False,
             "provider": provider.name,
             "mode": provider.mode,
             "latency_ms": int((time.perf_counter() - start) * 1000),
             "status_code": exc.status_code,
-            "error": redact_secrets(exc.to_payload()),
+            "error": redact_secrets(error),
         }
 
     return {
@@ -188,8 +197,8 @@ async def test_provider(
         "provider": provider.name,
         "mode": provider.mode,
         "latency_ms": int((time.perf_counter() - start) * 1000),
-        "model": res.model,
-        "content": res.content,
+        "model": redact_text(res.model, secret),
+        "content": redact_text(res.content, secret),
         "finish_reason": res.finish_reason,
         "usage": res.usage,
     }

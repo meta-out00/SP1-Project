@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
@@ -16,6 +16,7 @@ class DynamicJsonProvider(BaseProvider):
         code: str,
         message: str,
         error_type: str = "upstream_error",
+        detail: str | None = None,
     ) -> GatewayError:
         return GatewayError(
             status_code=status_code,
@@ -23,6 +24,7 @@ class DynamicJsonProvider(BaseProvider):
             message=message,
             error_type=error_type,
             provider=self.config.name,
+            detail=detail,
         )
 
     def _build_url(self) -> str:
@@ -87,7 +89,7 @@ class DynamicJsonProvider(BaseProvider):
         if not isinstance(req_template, dict):
             raise self._err(
                 500,
-                "invalid_mapping",
+                "INVALID_MAPPING",
                 "mapping.request_template must be a dict",
                 error_type="configuration_error",
             )
@@ -132,7 +134,7 @@ class DynamicJsonProvider(BaseProvider):
         except Exception as exc:
             raise self._err(
                 500,
-                "invalid_mapping",
+                "INVALID_MAPPING",
                 f"Invalid JSONPath '{path}': {exc}",
                 error_type="configuration_error",
             )
@@ -140,8 +142,10 @@ class DynamicJsonProvider(BaseProvider):
             return None
         return matches[0].value
 
-    def _raise_upstream_error(self, status_code: int, raw_body: bytes) -> None:
-        message = f"Upstream provider returned HTTP {status_code}"
+    def _raise_upstream_error(
+        self, status_code: int, raw_body: bytes, retry_after: str | None = None
+    ) -> None:
+        message = ""
         resp_map = self.config.mapping.get("response")
         err_path = (
             resp_map.get("error_message") if isinstance(resp_map, dict) else None
@@ -155,18 +159,7 @@ class DynamicJsonProvider(BaseProvider):
         except ValueError:
             pass
 
-        if status_code == 400:
-            out_status, code = 400, "upstream_bad_request"
-        elif status_code in (401, 403):
-            out_status, code = 502, "upstream_auth_error"
-        elif status_code == 429:
-            out_status, code = 429, "rate_limit_exceeded"
-        elif status_code >= 500:
-            out_status, code = 502, "upstream_server_error"
-        else:
-            out_status, code = 502, "upstream_error"
-
-        raise self._err(out_status, code, message)
+        raise self._upstream_error(status_code, message, retry_after)
 
     async def chat(self, req: NormalizedRequest) -> NormalizedResponse:
         url = self._build_url()
@@ -179,36 +172,39 @@ class DynamicJsonProvider(BaseProvider):
                     url, headers=headers, params=params, json=payload
                 )
         except httpx.TimeoutException:
-            raise self._err(504, "upstream_timeout", "Upstream provider timed out")
+            raise self._err(504, "UPSTREAM_TIMEOUT", "Upstream provider timed out")
         except httpx.RequestError as exc:
             raise self._err(
                 502,
-                "upstream_connection_error",
-                f"Could not connect to provider: {exc}",
+                "UPSTREAM_CONNECTION_ERROR",
+                "Could not connect to upstream provider",
+                detail=str(exc),
             )
 
         if resp.status_code >= 400:
-            self._raise_upstream_error(resp.status_code, resp.content)
+            self._raise_upstream_error(
+                resp.status_code, resp.content, resp.headers.get("retry-after")
+            )
 
         try:
             data = resp.json()
         except ValueError:
             raise self._err(
-                502, "invalid_upstream_response", "Upstream returned invalid JSON"
+                502, "INVALID_UPSTREAM_RESPONSE", "Upstream returned invalid JSON"
             )
 
         resp_map = self.config.mapping.get("response")
         if not isinstance(resp_map, dict):
             raise self._err(
                 500,
-                "invalid_mapping",
+                "INVALID_MAPPING",
                 "mapping.response must be a dict",
                 error_type="configuration_error",
             )
         if not isinstance(data, dict):
             raise self._err(
                 502,
-                "invalid_upstream_response",
+                "INVALID_UPSTREAM_RESPONSE",
                 "Upstream response must be a JSON object",
             )
 
@@ -217,7 +213,7 @@ class DynamicJsonProvider(BaseProvider):
         if raw_content is None and not blocked:
             raise self._err(
                 502,
-                "invalid_upstream_response",
+                "INVALID_UPSTREAM_RESPONSE",
                 "Could not extract reply content from upstream response",
             )
         content = "" if raw_content is None else str(raw_content)
@@ -258,10 +254,10 @@ class DynamicJsonProvider(BaseProvider):
 
     def chat_stream(
         self, req: NormalizedRequest
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         raise self._err(
             400,
-            "streaming_not_supported",
+            "STREAMING_NOT_SUPPORTED",
             f"Provider '{self.config.name}' does not support streaming",
             error_type="invalid_request_error",
         )

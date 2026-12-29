@@ -127,6 +127,12 @@ async def create_model(
     _admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> ModelOut:
+    # FR-01: default ต้องใช้งานได้จริง ตรวจก่อนปลด default ตัวเดิม
+    if payload.is_default and not payload.is_active:
+        raise _err(
+            400, "DEFAULT_MODEL_INACTIVE", "Default model must be active"
+        )
+
     provider = await db.get(Provider, payload.provider_id)
     if provider is None:
         raise _err(

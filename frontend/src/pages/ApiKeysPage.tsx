@@ -10,6 +10,9 @@ export default function ApiKeysPage() {
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
+  const [selectedRevoke, setSelectedRevoke] = useState<ApiKey | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [revokeError, setRevokeError] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -43,16 +46,19 @@ export default function ApiKeysPage() {
     }
   }
 
-  async function revoke(key: ApiKey) {
-    if (!window.confirm(`ต้องการ revoke key ของ "${key.owner_label}" หรือไม่? การดำเนินการนี้ย้อนกลับไม่ได้`)) return;
-    setError("");
-    setSuccess("");
+  async function confirmRevoke() {
+    if (!selectedRevoke) return;
+    setRevoking(true);
+    setRevokeError("");
     try {
-      await api.revokeApiKey(key.id);
-      setSuccess(`Revoke key ${key.key_prefix} เรียบร้อยแล้ว`);
+      await api.revokeApiKey(selectedRevoke.id);
+      setSelectedRevoke(null);
+      setSuccess(`Revoke key ${selectedRevoke.key_prefix} เรียบร้อยแล้ว`);
       await load();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setRevokeError(getErrorMessage(err));
+    } finally {
+      setRevoking(false);
     }
   }
 
@@ -84,7 +90,12 @@ export default function ApiKeysPage() {
                     <td>{key.expires_at ? formatDate(key.expires_at) : "ไม่หมดอายุ"}</td>
                     <td>{formatDate(key.last_used_at)}</td>
                     <td><StatusBadge active={key.is_active && !key.revoked_at} activeLabel="Active" inactiveLabel={key.revoked_at ? "Revoked" : "Inactive"} /></td>
-                    <td>{key.is_active && !key.revoked_at ? <button className="button button-danger button-small" title={`Revoke ${key.owner_label}`} onClick={() => void revoke(key)}>Revoke</button> : null}</td>
+                    <td>{key.is_active && !key.revoked_at ? <button className="button button-danger button-small" title={`Revoke ${key.owner_label}`} onClick={() => {
+                      setSelectedRevoke(key);
+                      setRevokeError("");
+                      setError("");
+                      setSuccess("");
+                    }}>Revoke</button> : null}</td>
                   </tr>
                 ))}
               </tbody>
@@ -94,7 +105,52 @@ export default function ApiKeysPage() {
       </section>
       {showCreate ? <CreateKeyModal roles={roles} onClose={() => setShowCreate(false)} onSubmit={createKey} /> : null}
       {createdKey ? <CreatedKeyModal apiKey={createdKey} onClose={() => setCreatedKey(null)} /> : null}
+      {selectedRevoke ? (
+        <RevokeKeyModal
+          apiKey={selectedRevoke}
+          error={revokeError}
+          loading={revoking}
+          onClose={() => {
+            if (!revoking) setSelectedRevoke(null);
+          }}
+          onConfirm={() => void confirmRevoke()}
+        />
+      ) : null}
     </>
+  );
+}
+
+function RevokeKeyModal({
+  apiKey,
+  error,
+  loading,
+  onClose,
+  onConfirm,
+}: {
+  apiKey: ApiKey;
+  error: string;
+  loading: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal title="Revoke API Key" onClose={onClose}>
+      <div className="created-key-content">
+        <div className="key-security-note">
+          <ShieldAlert size={17} />
+          <span><strong>การดำเนินการนี้ย้อนกลับไม่ได้</strong> — key นี้จะไม่สามารถใช้เรียก Gateway ได้อีก</span>
+        </div>
+        <h3>{apiKey.owner_label}</h3>
+        <div className="created-key-meta">Key prefix: {apiKey.key_prefix}</div>
+        {error ? <div className="form-error" role="alert">{error}</div> : null}
+        <div className="modal-actions">
+          <button className="button button-secondary" onClick={onClose} disabled={loading}>ยกเลิก</button>
+          <button className="button button-danger" onClick={onConfirm} disabled={loading}>
+            {loading ? "กำลัง Revoke..." : "ยืนยัน Revoke"}
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
