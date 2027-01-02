@@ -110,6 +110,9 @@ export const api = {
   createProvider(body: ProviderCreate) {
     return request<Provider>("/admin/providers", jsonBody(body));
   },
+  deleteProvider(id: number) {
+    return request<void>(`/admin/providers/${id}`, { method: "DELETE" });
+  },
   testProvider(id: number, model: string, message: string) {
     return request<ProviderTestResult>(
       `/admin/providers/${id}/test`,
@@ -122,11 +125,17 @@ export const api = {
   createModel(body: ModelCreate) {
     return request<Model>("/admin/models", jsonBody(body));
   },
+  deleteModel(id: number) {
+    return request<void>(`/admin/models/${id}`, { method: "DELETE" });
+  },
   roles() {
     return request<Role[]>("/admin/roles");
   },
   createRole(body: RoleCreate) {
     return request<Role>("/admin/roles", jsonBody(body));
+  },
+  deleteRole(id: number) {
+    return request<void>(`/admin/roles/${id}`, { method: "DELETE" });
   },
   apiKeys() {
     return request<ApiKey[]>("/admin/api-keys");

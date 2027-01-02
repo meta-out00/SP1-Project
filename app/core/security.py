@@ -1,5 +1,4 @@
 import hashlib
-import hmac
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -32,10 +31,6 @@ def generate_virtual_api_key(prefix: str = "gw") -> str:
 
 def hash_api_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
-
-
-def verify_api_key_hash(raw_key: str, expected_hash: str) -> bool:
-    return hmac.compare_digest(hash_api_key(raw_key), expected_hash)
 
 
 # 2. Provider API Key (คีย์ค่าย AI ของแอดมิน)

@@ -282,6 +282,8 @@ tbody tr:hover td { background: #fcfcff; }
 .provider-card-meta > span:first-child { display: inline-flex; align-items: center; gap: 5px; }
 .provider-card-meta svg { color: #737bd6; }
 .provider-card-footer { display: flex; align-items: center; justify-content: space-between; padding-top: 12px; border-top: 1px solid #eff1f5; color: #939aaa; font-size: 11px; }
+.provider-card-actions { display: flex; gap: 8px; }
+.provider-card-actions .button { min-height: 34px; }
 .provider-card-footer b { color: #5e667b; font-weight: 600; }
 .provider-empty { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; padding: 30px; }
 

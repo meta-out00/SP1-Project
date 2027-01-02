@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Boxes, Plus, Star } from "lucide-react";
 import { api } from "../api/client";
+import DeleteModal from "../components/DeleteModal";
 import { EmptyState, getErrorMessage, LoadingState, Modal, Notice, PageHeader, StatusBadge } from "../components/ui";
 import type { Model, Provider } from "../types";
 
@@ -9,6 +10,7 @@ export default function ModelsPage() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
+  const [selectedDelete, setSelectedDelete] = useState<Model | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -48,6 +50,13 @@ export default function ModelsPage() {
     }
   }
 
+  async function removeModel(model: Model) {
+    await api.deleteModel(model.id);
+    setSelectedDelete(null);
+    setSuccess(`ลบ Model ${model.model_name} เรียบร้อยแล้ว`);
+    await load();
+  }
+
   return (
     <>
       <PageHeader
@@ -64,7 +73,7 @@ export default function ModelsPage() {
         {loading ? <LoadingState /> : models.length === 0 ? <EmptyState title="No models yet" description="เพิ่ม provider ก่อน แล้วจึงเพิ่มโมเดลที่ต้องการเปิดให้ใช้งาน" /> : (
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Client Model</th><th>Provider</th><th>Provider Model</th><th>Status</th><th>Default</th><th>Created</th></tr></thead>
+              <thead><tr><th>Client Model</th><th>Provider</th><th>Provider Model</th><th>Status</th><th>Default</th><th>Created</th><th /></tr></thead>
               <tbody>
                 {models.map((model) => (
                   <tr key={model.id}>
@@ -74,6 +83,7 @@ export default function ModelsPage() {
                     <td><StatusBadge active={model.is_active} /></td>
                     <td>{model.is_default ? <span className="default-model"><Star size={14} fill="currentColor" /> Default</span> : "—"}</td>
                     <td>{new Intl.DateTimeFormat("th-TH", { dateStyle: "medium" }).format(new Date(model.created_at))}</td>
+                    <td><button className="button button-danger button-small" disabled={model.is_default} title={model.is_default ? "ลบโมเดลเริ่มต้นไม่ได้ ต้องตั้งโมเดลอื่นเป็นค่าเริ่มต้นก่อน" : `ลบ ${model.model_name}`} onClick={() => { setSelectedDelete(model); setSuccess(""); }}>ลบ</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -81,6 +91,15 @@ export default function ModelsPage() {
           </div>
         )}
       </section>
+      {selectedDelete ? (
+        <DeleteModal
+          title="Delete Model"
+          name={selectedDelete.model_name}
+          detail="ทุก role จะเรียกโมเดลนี้ไม่ได้อีก ส่วน usage log ยังอยู่แต่จะไม่ระบุชื่อโมเดล"
+          onClose={() => setSelectedDelete(null)}
+          onDelete={() => removeModel(selectedDelete)}
+        />
+      ) : null}
       {showCreate ? <CreateModelModal providers={providers} onClose={() => setShowCreate(false)} onSubmit={createModel} /> : null}
     </>
   );

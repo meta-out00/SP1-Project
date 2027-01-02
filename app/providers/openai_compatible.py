@@ -14,27 +14,6 @@ class _StreamOptionsRejected(Exception):
 
 
 class OpenAICompatibleProvider(BaseProvider):
-    def _build_url(self) -> str:
-        base = self.config.base_url.rstrip("/")
-        path = self.config.endpoint_path.lstrip("/")
-        return f"{base}/{path}"
-
-    def _build_auth(self) -> tuple[dict[str, str], dict[str, str]]:
-        headers: dict[str, str] = {}
-        params: dict[str, str] = {}
-        mode = self.config.auth_mode
-        key = self.config.api_key
-        key_name = self.config.auth_key_name
-
-        if mode == "bearer" and key:
-            headers["Authorization"] = f"Bearer {key}"
-        elif mode == "header" and key and key_name:
-            headers[key_name] = key
-        elif mode == "query" and key and key_name:
-            params[key_name] = key
-
-        return headers, params
-
     def _build_payload(
         self, req: NormalizedRequest, stream: bool, ask_usage: bool = True
     ) -> dict[str, Any]:

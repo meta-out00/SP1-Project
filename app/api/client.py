@@ -1,3 +1,4 @@
+import logging
 import time
 import uuid
 from typing import Any
@@ -8,10 +9,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import GatewayError
-from app.core.security import decrypt_secret
 from app.db.models import Model, Provider
 from app.db.session import get_db
-from app.providers.base import ProviderConfig
+from app.providers.registry import to_provider_config
 from app.schemas.client import ChatCompletionRequest, ChatCompletionResponse
 from app.services.access import (
     DEFAULT_OUTPUT_RESERVE,
@@ -30,6 +30,8 @@ from app.services.chat import (
     prepare_chat_stream,
     run_chat,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["client"])
 client_bearer = HTTPBearer(auto_error=False, scheme_name="GatewayApiKey")
@@ -52,21 +54,6 @@ def _require_bearer_key(
             retryable=False,
         )
     return creds.credentials.strip()
-
-
-def _to_provider_config(p: Provider) -> ProviderConfig:
-    api_key = decrypt_secret(p.encrypted_api_key) if p.encrypted_api_key else None
-    return ProviderConfig(
-        name=p.name,
-        mode=p.mode,
-        base_url=p.base_url,
-        endpoint_path=p.endpoint_path,
-        auth_mode=p.auth_mode,
-        auth_key_name=p.auth_key_name,
-        api_key=api_key,
-        timeout_seconds=p.timeout_seconds,
-        mapping=p.mapping or {},
-    )
 
 
 @router.post("/chat/completions", response_model=None)
@@ -110,7 +97,7 @@ async def chat_completions(
         )
         await enforce_rpm_limit(db, api_key)
 
-        config = _to_provider_config(provider)
+        config = to_provider_config(provider)
 
         if req.stream:
             async def log_stream(
@@ -175,6 +162,29 @@ async def chat_completions(
             error_code=exc.code,
         )
         raise
+    except Exception as exc:
+        # บั๊กหรือฐานข้อมูลล่ม: เก็บ traceback ไว้ฝั่งเซิร์ฟเวอร์ ผู้ใช้เห็นแค่ข้อความกลาง
+        logger.exception("Unexpected error in chat_completions (%s)", request_id)
+        try:
+            await save_request_log(
+                request_id=request_id,
+                api_key_id=api_key_id,
+                model_id=model_id,
+                provider_id=provider_id,
+                is_stream=req.stream,
+                status_code=500,
+                latency_ms=int((time.perf_counter() - start) * 1000),
+                error_code="INTERNAL_ERROR",
+            )
+        except Exception:
+            logger.exception("Could not save request log (%s)", request_id)
+        raise GatewayError(
+            status_code=500,
+            code="INTERNAL_ERROR",
+            message="Internal server error",
+            request_id=request_id,
+            retryable=False,
+        ) from exc
     finally:
         if pending is not None:
             await settle_quota(pending, 0)

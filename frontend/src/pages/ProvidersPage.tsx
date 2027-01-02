@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Check, FlaskConical, Plus, RefreshCw, Server, ShieldCheck } from "lucide-react";
 import { api } from "../api/client";
+import DeleteModal from "../components/DeleteModal";
 import { EmptyState, getErrorMessage, LoadingState, Modal, Notice, PageHeader, StatusBadge } from "../components/ui";
 import type { AuthMode, Provider, ProviderCreate, ProviderMode, ProviderTestResult } from "../types";
 
@@ -43,6 +44,7 @@ export default function ProvidersPage() {
   const [saving, setSaving] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [selectedTest, setSelectedTest] = useState<Provider | null>(null);
+  const [selectedDelete, setSelectedDelete] = useState<Provider | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -74,6 +76,13 @@ export default function ProvidersPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  async function removeProvider(provider: Provider) {
+    await api.deleteProvider(provider.id);
+    setSelectedDelete(null);
+    setSuccess(`ลบ Provider ${provider.name} เรียบร้อยแล้ว`);
+    await load();
   }
 
   return (
@@ -112,11 +121,23 @@ export default function ProvidersPage() {
             </div>
             <div className="provider-card-footer">
               <span>Timeout <b>{provider.timeout_seconds}s</b></span>
-              <button className="button button-secondary button-small" onClick={() => setSelectedTest(provider)}><FlaskConical size={15} /> ทดสอบ</button>
+              <div className="provider-card-actions">
+                <button className="button button-secondary button-small" onClick={() => setSelectedTest(provider)}><FlaskConical size={15} /> ทดสอบ</button>
+                <button className="button button-danger button-small" title={`ลบ ${provider.name}`} onClick={() => { setSelectedDelete(provider); setSuccess(""); }}>ลบ</button>
+              </div>
             </div>
           </article>
         ))}
       </section>
+      {selectedDelete ? (
+        <DeleteModal
+          title="Delete Provider"
+          name={selectedDelete.name}
+          detail="ต้องลบโมเดลของ provider นี้ให้หมดก่อนจึงจะลบได้"
+          onClose={() => setSelectedDelete(null)}
+          onDelete={() => removeProvider(selectedDelete)}
+        />
+      ) : null}
       {showCreate ? <CreateProviderModal onClose={() => setShowCreate(false)} onSubmit={createProvider} saving={saving} /> : null}
       {selectedTest ? <ProviderTestModal provider={selectedTest} onClose={() => setSelectedTest(null)} /> : null}
     </>

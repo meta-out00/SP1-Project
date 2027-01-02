@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -33,6 +33,11 @@ def _err(status_code: int, code: str, message: str) -> GatewayError:
         message=message,
         retryable=False,
     )
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    """ชื่อ constraint ที่ถูกละเมิด (asyncpg เก็บไว้ใน error ต้นเหตุ)"""
+    return getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
 
 
 def _to_model_out(m: Model, provider_name: str) -> ModelOut:
@@ -140,7 +145,7 @@ async def create_model(
         )
 
     provider_name = provider.name
-    model_name = payload.model_name.strip()
+    model_name = payload.model_name
 
     if payload.is_default:
         await db.execute(
@@ -150,8 +155,8 @@ async def create_model(
     model = Model(
         provider_id=provider.id,
         model_name=model_name,
-        display_name=payload.display_name.strip() if payload.display_name else None,
-        real_model_name=payload.real_model_name.strip(),
+        display_name=payload.display_name or None,
+        real_model_name=payload.real_model_name,
         is_default=payload.is_default,
         is_active=payload.is_active,
     )
@@ -163,11 +168,51 @@ async def create_model(
             role_ids = (await db.execute(select(Role.id))).scalars().all()
             db.add_all([RoleModel(role_id=rid, model_id=model.id) for rid in role_ids])
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise _err(409, "MODEL_NAME_EXISTS", f"Model '{model_name}' already exists")
+        constraint = _constraint_name(exc)
+        if constraint == "ix_models_model_name":
+            raise _err(
+                409, "MODEL_NAME_EXISTS", f"Model '{model_name}' already exists"
+            )
+        if constraint == "uq_models_single_default":
+            raise _err(
+                409,
+                "DEFAULT_MODEL_CONFLICT",
+                "Another default model was set at the same time, please try again",
+            )
+        raise _err(
+            409, "MODEL_CONFLICT", "Model conflicts with existing or changed data"
+        )
     await db.refresh(model)
     return _to_model_out(model, provider_name)
+
+
+@router.delete("/models/{model_id}", status_code=204)
+async def delete_model(
+    model_id: int,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    # สิทธิ์ใน role_models ถูกลบตาม (CASCADE) ส่วน log ยังอยู่ (SET NULL)
+    deleted_id = (
+        await db.execute(
+            delete(Model)
+            .where(Model.id == model_id, Model.is_default.is_(False))
+            .returning(Model.id)
+        )
+    ).scalar_one_or_none()
+    await db.commit()
+    if deleted_id is not None:
+        return
+    if await db.get(Model, model_id) is None:
+        raise _err(404, "MODEL_NOT_FOUND", f"Model id={model_id} not found")
+    # ลบ default แล้วผู้ใช้ที่ไม่ระบุโมเดลจะเรียกไม่ได้เลย
+    raise _err(
+        409,
+        "DEFAULT_MODEL_IN_USE",
+        "Cannot delete the default model, set another default model first",
+    )
 
 
 # --- Roles ---
@@ -209,13 +254,13 @@ async def create_role(
         models.append(default_model)
         models.sort(key=lambda m: m.id)
 
-    name = payload.name.strip()
+    name = payload.name
     model_ids = [m.id for m in models]
     model_names = [m.model_name for m in models]
 
     role = Role(
         name=name,
-        display_name=payload.display_name.strip() if payload.display_name else name,
+        display_name=payload.display_name or name,
         default_quota_period=payload.default_quota_period,
         default_quota_timezone=payload.default_quota_timezone,
         default_quota_limit=payload.default_quota_limit,
@@ -232,6 +277,29 @@ async def create_role(
         raise _err(409, "ROLE_NAME_EXISTS", f"Role '{name}' already exists")
     await db.refresh(role)
     return _to_role_out(role, model_ids, model_names)
+
+
+@router.delete("/roles/{role_id}", status_code=204)
+async def delete_role(
+    role_id: int,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    try:
+        deleted_id = (
+            await db.execute(
+                delete(Role).where(Role.id == role_id).returning(Role.id)
+            )
+        ).scalar_one_or_none()
+        await db.commit()
+    except IntegrityError:
+        # FK แบบ RESTRICT: ยังมีคีย์ผูกอยู่ (รวมคีย์ที่ revoke แล้ว)
+        await db.rollback()
+        raise _err(
+            409, "ROLE_IN_USE", "Role still has API keys (including revoked keys)"
+        )
+    if deleted_id is None:
+        raise _err(404, "ROLE_NOT_FOUND", f"Role id={role_id} not found")
 
 
 # --- API Keys ---
@@ -270,7 +338,7 @@ async def create_api_key(
     raw_key = generate_virtual_api_key()
     key = ApiKey(
         role_id=role.id,
-        owner_label=payload.owner_label.strip(),
+        owner_label=payload.owner_label,
         key_prefix=raw_key[:10],
         key_hash=hash_api_key(raw_key),
         quota_period=quota_period,

@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -7,6 +8,7 @@ from jsonpath_ng import parse as parse_jsonpath
 
 from app.core.errors import GatewayError
 from app.providers.base import BaseProvider, NormalizedRequest, NormalizedResponse
+from app.schemas.mapping import PLACEHOLDER_RE
 
 
 class DynamicJsonProvider(BaseProvider):
@@ -27,25 +29,6 @@ class DynamicJsonProvider(BaseProvider):
             detail=detail,
         )
 
-    def _build_url(self) -> str:
-        return f"{self.config.base_url.rstrip('/')}/{self.config.endpoint_path.lstrip('/')}"
-
-    def _build_auth(self) -> tuple[dict[str, str], dict[str, str]]:
-        headers: dict[str, str] = {}
-        params: dict[str, str] = {}
-        mode, key, key_name = (
-            self.config.auth_mode,
-            self.config.api_key,
-            self.config.auth_key_name,
-        )
-        if mode == "bearer" and key:
-            headers["Authorization"] = f"Bearer {key}"
-        elif mode == "header" and key and key_name:
-            headers[key_name] = key
-        elif mode == "query" and key and key_name:
-            params[key_name] = key
-        return headers, params
-
     def _render_template(
         self, template: Any, context: dict[str, Any], omit_null: bool = True
     ) -> Any:
@@ -60,12 +43,14 @@ class DynamicJsonProvider(BaseProvider):
                 key = stripped[2:-2].strip()
                 return context.get(key)
             # ข้อความผสม เช่น "prefix-{{model}}" -> แทนเฉพาะจุดที่เป็น placeholder
-            result = template
-            for k, v in context.items():
-                placeholder = f"{{{{{k}}}}}"
-                if placeholder in result:
-                    result = result.replace(placeholder, "" if v is None else str(v))
-            return result
+            def fill(match: re.Match[str]) -> str:
+                key = match.group(1).strip()
+                if key not in context:
+                    return match.group(0)
+                value = context[key]
+                return "" if value is None else str(value)
+
+            return PLACEHOLDER_RE.sub(fill, template)
 
         if isinstance(template, list):
             return [

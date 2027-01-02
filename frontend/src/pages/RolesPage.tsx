@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Plus, ShieldCheck, UsersRound } from "lucide-react";
 import { api } from "../api/client";
+import DeleteModal from "../components/DeleteModal";
 import { EmptyState, formatNumber, getErrorMessage, LoadingState, Modal, Notice, PageHeader, StatusBadge } from "../components/ui";
 import type { Model, Role } from "../types";
 
@@ -9,6 +10,7 @@ export default function RolesPage() {
   const [models, setModels] = useState<Model[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
+  const [selectedDelete, setSelectedDelete] = useState<Role | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -50,6 +52,13 @@ export default function RolesPage() {
     }
   }
 
+  async function removeRole(role: Role) {
+    await api.deleteRole(role.id);
+    setSelectedDelete(null);
+    setSuccess(`ลบ Role ${role.name} เรียบร้อยแล้ว`);
+    await load();
+  }
+
   return (
     <>
       <PageHeader
@@ -69,7 +78,7 @@ export default function RolesPage() {
         {loading ? <LoadingState /> : roles.length === 0 ? <EmptyState title="No roles yet" description="สร้าง Role ก่อนออก Virtual key ให้ผู้ใช้งาน" /> : (
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Role</th><th>Default Quota</th><th>RPM Limit</th><th>Allowed Models</th><th>Status</th><th>Created</th></tr></thead>
+              <thead><tr><th>Role</th><th>Default Quota</th><th>RPM Limit</th><th>Allowed Models</th><th>Status</th><th>Created</th><th /></tr></thead>
               <tbody>
                 {roles.map((role) => (
                   <tr key={role.id}>
@@ -79,6 +88,7 @@ export default function RolesPage() {
                     <td><div className="model-chip-list">{role.model_names.length ? role.model_names.map((name) => <span className="model-chip" key={name}>{name}</span>) : <span className="muted-small">ไม่มีโมเดล</span>}</div></td>
                     <td><StatusBadge active={role.is_active} /></td>
                     <td>{new Intl.DateTimeFormat("th-TH", { dateStyle: "medium" }).format(new Date(role.created_at))}</td>
+                    <td><button className="button button-danger button-small" title={`ลบ ${role.name}`} onClick={() => { setSelectedDelete(role); setSuccess(""); }}>ลบ</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -86,6 +96,15 @@ export default function RolesPage() {
           </div>
         )}
       </section>
+      {selectedDelete ? (
+        <DeleteModal
+          title="Delete Role"
+          name={selectedDelete.name}
+          detail="ลบได้เฉพาะ role ที่ไม่มี API key ผูกอยู่ รวมถึง key ที่ revoke แล้ว"
+          onClose={() => setSelectedDelete(null)}
+          onDelete={() => removeRole(selectedDelete)}
+        />
+      ) : null}
       {showCreate ? <CreateRoleModal models={models} onClose={() => setShowCreate(false)} onSubmit={createRole} /> : null}
     </>
   );

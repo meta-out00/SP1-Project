@@ -40,6 +40,8 @@ class AdminLoginResponse(BaseModel):
 
 # --- Providers ---
 class ProviderCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     name: str = Field(min_length=1, max_length=100)
     mode: ProviderMode
     base_url: str = Field(min_length=1, max_length=500)
@@ -55,13 +57,11 @@ class ProviderCreate(BaseModel):
     def validate_provider(self) -> "ProviderCreate":
         if not self.base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http:// or https://")
-        if self.auth_mode in ("header", "query") and not (
-            self.auth_key_name and self.auth_key_name.strip()
-        ):
+        if self.auth_mode in ("header", "query") and not self.auth_key_name:
             raise ValueError(
                 "auth_key_name is required when auth_mode is header or query"
             )
-        if self.auth_mode != "none" and not (self.api_key and self.api_key.strip()):
+        if self.auth_mode != "none" and not self.api_key:
             raise ValueError("api_key is required when auth_mode is not none")
         if self.mode == "dynamic_json":
             try:
@@ -94,6 +94,8 @@ class ProviderOut(BaseModel):
 
 # --- Models ---
 class ModelCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     provider_id: int
     model_name: str = Field(min_length=1, max_length=150)
     display_name: str | None = Field(default=None, max_length=150)
@@ -117,6 +119,8 @@ class ModelOut(BaseModel):
 
 # --- Roles ---
 class RoleCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     name: str = Field(min_length=1, max_length=50)
     display_name: str | None = Field(default=None, max_length=100)
     default_quota_period: QuotaPeriod = "monthly"
@@ -149,6 +153,8 @@ class RoleOut(BaseModel):
 
 # --- API Keys ---
 class ApiKeyCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     owner_label: str = Field(min_length=1, max_length=150)
     role_id: int
     quota_period: QuotaPeriod | None = None

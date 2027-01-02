@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +13,6 @@ from app.core.config import get_settings
 from app.core.errors import GatewayError
 from app.core.security import (
     create_access_token,
-    decrypt_secret,
     encrypt_secret,
     redact_secrets,
     redact_text,
@@ -21,8 +20,8 @@ from app.core.security import (
 )
 from app.db.models import AdminUser, Provider
 from app.db.session import get_db
-from app.providers.base import NormalizedRequest, ProviderConfig
-from app.providers.registry import get_provider
+from app.providers.base import NormalizedRequest
+from app.providers.registry import get_provider, to_provider_config
 from app.schemas.admin import (
     AdminLoginRequest,
     AdminLoginResponse,
@@ -53,21 +52,6 @@ def _to_provider_out(p: Provider) -> ProviderOut:
         is_active=p.is_active,
         created_at=p.created_at,
         updated_at=p.updated_at,
-    )
-
-
-def _to_provider_config(p: Provider) -> ProviderConfig:
-    api_key = decrypt_secret(p.encrypted_api_key) if p.encrypted_api_key else None
-    return ProviderConfig(
-        name=p.name,
-        mode=p.mode,
-        base_url=p.base_url,
-        endpoint_path=p.endpoint_path,
-        auth_mode=p.auth_mode,
-        auth_key_name=p.auth_key_name,
-        api_key=api_key,
-        timeout_seconds=p.timeout_seconds,
-        mapping=p.mapping or {},
     )
 
 
@@ -118,16 +102,15 @@ async def create_provider(
     _admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> ProviderOut:
-    provider_name = payload.name.strip()
-    raw_key = payload.api_key.strip() if payload.api_key else ""
+    provider_name = payload.name
     provider = Provider(
         name=provider_name,
         mode=payload.mode,
-        base_url=payload.base_url.strip(),
-        endpoint_path=payload.endpoint_path.strip(),
+        base_url=payload.base_url,
+        endpoint_path=payload.endpoint_path,
         auth_mode=payload.auth_mode,
-        auth_key_name=payload.auth_key_name.strip() if payload.auth_key_name else None,
-        encrypted_api_key=encrypt_secret(raw_key) if raw_key else None,
+        auth_key_name=payload.auth_key_name or None,
+        encrypted_api_key=encrypt_secret(payload.api_key) if payload.api_key else None,
         timeout_seconds=payload.timeout_seconds,
         mapping=payload.mapping,
         is_active=payload.is_active,
@@ -145,6 +128,39 @@ async def create_provider(
         )
     await db.refresh(provider)
     return _to_provider_out(provider)
+
+
+@router.delete("/providers/{provider_id}", status_code=204)
+async def delete_provider(
+    provider_id: int,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    try:
+        deleted_id = (
+            await db.execute(
+                delete(Provider)
+                .where(Provider.id == provider_id)
+                .returning(Provider.id)
+            )
+        ).scalar_one_or_none()
+        await db.commit()
+    except IntegrityError:
+        # FK แบบ RESTRICT: ยังมีโมเดลผูกอยู่
+        await db.rollback()
+        raise GatewayError(
+            status_code=409,
+            code="PROVIDER_IN_USE",
+            message="Provider still has models, delete them first",
+            retryable=False,
+        )
+    if deleted_id is None:
+        raise GatewayError(
+            status_code=404,
+            code="PROVIDER_NOT_FOUND",
+            message=f"Provider id={provider_id} not found",
+            retryable=False,
+        )
 
 
 @router.post("/providers/{provider_id}/test")
@@ -168,7 +184,7 @@ async def test_provider(
 
     secret: str | None = None
     try:
-        config = _to_provider_config(provider)
+        config = to_provider_config(provider)
         secret = config.api_key
         adapter = get_provider(config)
         res = await adapter.chat(

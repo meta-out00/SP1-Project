@@ -42,6 +42,31 @@ def _to_normalized_request(
     )
 
 
+def _resolve_usage(
+    req: ChatCompletionRequest, usage: dict[str, int], content: str
+) -> UsageInfo:
+    """เติมยอดโทเค็นที่ค่ายไม่ได้ส่งมา: คำนวณจากยอดรวมก่อน ถ้าไม่มีจึงประมาณ"""
+    prompt = usage.get("prompt_tokens") or 0
+    completion = usage.get("completion_tokens") or 0
+    total = usage.get("total_tokens") or 0
+
+    if not prompt and not completion and total:
+        # ค่ายส่งแค่ยอดรวม: แบ่งให้ผลบวกเท่ายอดจริงเสมอ
+        prompt = min(estimate_input_tokens(req), total)
+        completion = total - prompt
+    else:
+        if not prompt:
+            prompt = max(0, total - completion) or estimate_input_tokens(req)
+        if not completion and content:
+            completion = max(0, total - prompt) or estimate_tokens(content)
+
+    return UsageInfo(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=max(total, prompt + completion),
+    )
+
+
 def _format_sse_chunk(
     chunk: dict[str, Any], fallback_id: str, created: int, fallback_model: str
 ) -> str:
@@ -89,7 +114,7 @@ async def run_chat(
                 finish_reason=res.finish_reason,
             )
         ],
-        usage=UsageInfo(**res.usage),
+        usage=_resolve_usage(req, res.usage, res.content),
     )
 
 
@@ -117,16 +142,15 @@ class ChatStream:
         self._finished = False
 
     def _final_usage(self, completed: bool) -> dict[str, int]:
+        text = "".join(self._text)
+        if completed:
+            return _resolve_usage(self._req, self._usage, text).model_dump()
+        # จบกลางทาง: ยอดจากค่ายอาจยังไม่ครบ จึงเทียบกับข้อความที่ได้รับแล้ว
         prompt = int(self._usage.get("prompt_tokens") or 0)
         completion = int(self._usage.get("completion_tokens") or 0)
-        if completed and prompt + completion > 0:
-            return {"prompt_tokens": prompt, "completion_tokens": completion}
-        # ไม่ได้ยอดจริงครบ: ประมาณจากข้อความที่ได้รับจากค่ายแล้ว
         return {
             "prompt_tokens": prompt or estimate_input_tokens(self._req),
-            "completion_tokens": max(
-                completion, estimate_tokens("".join(self._text))
-            ),
+            "completion_tokens": max(completion, estimate_tokens(text)),
         }
 
     async def _finish(self, status_code: int, error_code: str | None) -> None:
